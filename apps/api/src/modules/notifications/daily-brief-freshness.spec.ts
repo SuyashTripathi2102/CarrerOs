@@ -132,10 +132,12 @@ describe('the 14:00 digest: unverified jobs appear below, labelled', () => {
     expect(carries(queries[0], recentlySeenSql('j'))).toBe(false);
 
     expect(sends).toHaveLength(1);
+    // v2 renders each job as a title line, then a facts line
+    // ("company · place · fit · note"): the label belongs on the facts line.
     const lines = sends[0].split('\n');
-    const recent = lines.find((l) => l.includes('Recent Role'))!;
-    const old = lines.find((l) => l.includes('Old Role'))!;
-    expect(recent).not.toContain('unverified');
-    expect(old).toContain('<i>unverified, last seen 5 days ago</i>');
+    const factsOf = (title: string) =>
+      lines[lines.findIndex((l) => l.includes(title)) + 1];
+    expect(factsOf('Recent Role')).not.toContain('unverified');
+    expect(factsOf('Old Role')).toContain('unverified, last seen 5 days ago');
   });
 });
