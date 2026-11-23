@@ -42,6 +42,9 @@ const baseMatch = (id = 'match-1') => ({
     workMode: 'REMOTE',
     postedAt: new Date(),
     firstSeenAt: new Date(),
+    // Every real job row carries these; the APPLY gate reads them.
+    status: 'ACTIVE',
+    lastSeenAt: new Date(),
     salaryMin: null,
     salaryMax: null,
     currency: null,
@@ -75,6 +78,8 @@ function build(
     onSend?: (rows: Row[]) => void;
     /** Runs once, just before the first compare-and-set write: another writer's change. */
     beforeFirstWrite?: (rows: Row[]) => void;
+    /** Overrides on the match's job, e.g. its status or lastSeenAt. */
+    job?: Record<string, unknown>;
   } = {},
 ) {
   const calls = {
@@ -109,7 +114,12 @@ function build(
     jobMatch: {
       findUnique: async ({ where }: { where: { id: string } }) => {
         if (where.id === opts.throwsFor) throw new Error('database hiccup');
-        return { ...baseMatch(where.id), notifiedAt: null };
+        const match = baseMatch(where.id);
+        return {
+          ...match,
+          job: { ...match.job, ...opts.job },
+          notifiedAt: null,
+        };
       },
       update: async ({ where }: { where: { id: string } }) => {
         if (opts.updateFails) throw new Error('database write failed');
@@ -589,5 +599,67 @@ describe('every write to an existing record is a compare-and-set on the version 
       version: 3,
     });
     expect(calls.sends).toHaveLength(0);
+  });
+});
+
+/**
+ * Stale-job suppression, phase A: an APPLY alert goes out only for a job a crawl
+ * listed within the last 48 hours. Anything else is held, visibly (a log line),
+ * without touching the job, the match or any delivery record.
+ */
+describe('freshness gate', () => {
+  const hoursAgo = (h: number) => new Date(Date.now() - h * 3_600_000);
+
+  it('holds an APPLY whose job was not listed within 48 h: nothing sent, recorded or marked', async () => {
+    const log = jest
+      .spyOn(Logger.prototype, 'log')
+      .mockImplementation(() => undefined);
+    const { service, calls } = build({ job: { lastSeenAt: hoursAgo(72) } });
+
+    await expect(service.maybeNotifyMatch('match-1')).resolves.toBe(false);
+
+    expect(calls.sends).toEqual([]);
+    expect(calls.rows).toEqual([]);
+    expect(calls.marked).toEqual([]);
+    expect(log).toHaveBeenCalledWith(
+      expect.stringContaining('unverified, last seen 3 days ago'),
+    );
+    log.mockRestore();
+  });
+
+  it('holds an APPLY whose job is REMOVED, however recently it was seen', async () => {
+    const { service, calls } = build({
+      job: { status: 'REMOVED', lastSeenAt: new Date() },
+    });
+
+    await expect(service.maybeNotifyMatch('match-1')).resolves.toBe(false);
+
+    expect(calls.sends).toEqual([]);
+    expect(calls.rows).toEqual([]);
+  });
+
+  it('sends an APPLY whose job was listed 47 h ago', async () => {
+    const { service, calls } = build({ job: { lastSeenAt: hoursAgo(47) } });
+
+    await expect(service.maybeNotifyMatch('match-1')).resolves.toBe(true);
+
+    expect(calls.sends).toHaveLength(1);
+  });
+
+  it('treats a future lastSeenAt as seen now, and warns about the clock skew', async () => {
+    const warn = jest
+      .spyOn(Logger.prototype, 'warn')
+      .mockImplementation(() => undefined);
+    const { service, calls } = build({
+      job: { lastSeenAt: new Date(Date.now() + 3_600_000) },
+    });
+
+    await expect(service.maybeNotifyMatch('match-1')).resolves.toBe(true);
+
+    expect(calls.sends).toHaveLength(1);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('lastSeenAt is in the future'),
+    );
+    warn.mockRestore();
   });
 });

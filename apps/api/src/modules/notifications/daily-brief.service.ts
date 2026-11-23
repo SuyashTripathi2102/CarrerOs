@@ -10,6 +10,12 @@ import { locationTags } from '../matching/location-filter';
 import { opportunityScore, type HiringTrend } from '../matching/opportunity-score';
 import { TelegramChannel } from './channels';
 import { publicDashboardUrl } from './dashboard-url';
+import {
+  jobFreshness,
+  lastSeenLabel,
+  recentlySeenFirstSql,
+  recentlySeenSql,
+} from '../../common/job-freshness';
 
 /**
  * A retirement gets a line in the brief when it retired at least this many
@@ -70,11 +76,20 @@ export class DailyBriefService {
 
     let sent = 0;
     for (const user of users) {
+      // Recently seen jobs first; UNVERIFIED ones (not listed by a crawl within
+      // the freshness window) still appear, below them, labelled with their age.
       const jobs = await this.prisma.$queryRaw<
-        { matchId: string; score: number; title: string; company: string; jobId: string }[]
+        {
+          matchId: string;
+          score: number;
+          title: string;
+          company: string;
+          jobId: string;
+          lastSeenAt: Date;
+        }[]
       >`
         SELECT m.id AS "matchId", round(m."opportunityScore") AS score, j.title,
-               c.name AS company, j.id AS "jobId"
+               c.name AS company, j.id AS "jobId", j."lastSeenAt"
         FROM job_matches m
         JOIN jobs j ON j.id = m."jobId" AND j.status = 'ACTIVE'
         JOIN companies c ON c.id = j."companyId"
@@ -85,18 +100,27 @@ export class DailyBriefService {
           AND COALESCE(j."postedAt", j."firstSeenAt") >= now() - interval '30 days'
           AND (j.country = 'IN' OR j.location ~* 'india|bengaluru|bangalore|mumbai|pune|delhi|hyderabad|chennai|noida|gurgaon|indore|ahmedabad')
           AND ${notActedOnSql(user.id)}
-        ORDER BY m."opportunityScore" DESC
+        ORDER BY ${recentlySeenFirstSql('j')}, m."opportunityScore" DESC
         LIMIT 8
       `;
       if (jobs.length === 0) continue;
 
+      const now = new Date();
       const lines = [
         `🟡 <b>Midday digest — ${jobs.length} worth a look</b>`,
         `Good matches that didn't quite hit "apply now" — your call:`,
         ``,
-        ...jobs.map(
-          (j) => `• ${j.score} · <b>${escapeHtml(j.title)}</b> — ${escapeHtml(j.company)}`,
-        ),
+        ...jobs.map((j) => {
+          const unverified =
+            jobFreshness(
+              { status: 'ACTIVE', lastSeenAt: j.lastSeenAt },
+              now,
+            ) === 'UNVERIFIED';
+          const label = unverified
+            ? ` · <i>unverified, ${lastSeenLabel(j.lastSeenAt, now)}</i>`
+            : '';
+          return `• ${j.score} · <b>${escapeHtml(j.title)}</b> — ${escapeHtml(j.company)}${label}`;
+        }),
       ];
       const buttons = this.dashboardUrl
         ? [[{ text: '📊 Open Mission Control', url: this.dashboardUrl }]]
@@ -187,6 +211,8 @@ export class DailyBriefService {
             AND m.verdict = 'APPLY'
             AND COALESCE(j."postedAt", j."firstSeenAt") >= ${weekAgo}
             AND ${notActedOnSql(userId)}
+            -- "Do today" only for a job a crawl listed recently (job-freshness.ts).
+            AND ${recentlySeenSql('j')}
           ORDER BY m."opportunityScore" DESC LIMIT 3
         `,
         this.prisma.$queryRaw<
@@ -202,7 +228,8 @@ export class DailyBriefService {
             AND m.verdict = 'CONSIDER'
             AND COALESCE(j."postedAt", j."firstSeenAt") >= ${new Date(Date.now() - 30 * 86_400_000)}
             AND ${notActedOnSql(userId)}
-          ORDER BY m."opportunityScore" DESC LIMIT 3
+          -- Recently seen first; unverified jobs may follow (job-freshness.ts).
+          ORDER BY ${recentlySeenFirstSql('j')}, m."opportunityScore" DESC LIMIT 3
         `,
         // "Fresh roles this week": companies with the most FRESH (≤7d posted),
         // India, engineering-titled openings. The old query grouped every job
@@ -430,6 +457,8 @@ export class DailyBriefService {
       LEFT JOIN company_intelligence ci ON ci."companyId" = c.id
       WHERE (j.country = 'IN' OR j.location ~* 'india|bengaluru|bangalore|mumbai|pune|delhi|hyderabad|chennai|noida|gurgaon|gurugram|indore|ahmedabad|kolkata')
         AND COALESCE(j."postedAt", j."firstSeenAt") >= now() - interval '30 days'
+        -- "Today's top opportunities" only for jobs a crawl listed recently.
+        AND ${recentlySeenSql('j')}
       ORDER BY je.vector <=> re.vector
       LIMIT 60
     `;

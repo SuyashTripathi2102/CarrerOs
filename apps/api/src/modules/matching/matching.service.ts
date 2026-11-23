@@ -24,6 +24,7 @@ import { opportunityScore, type HiringTrend } from './opportunity-score';
 import { SourceTrustService } from '../source-trust/source-trust.service';
 import { AiUsageService } from '../ai/ai-usage.service';
 import { AiSpendBlockedError } from '../ai/spend-policy';
+import { jobFreshness, type JobFreshness } from '../../common/job-freshness';
 
 const SIMILARITY_TOP_K = 40; // pgvector prefilter size
 const LLM_SCORE_TOP_N = 15; // how many get deep LLM scoring
@@ -104,13 +105,38 @@ const STATE_RANK: Record<RecommendationState, number> = {
  * approved job must not be pushed below a merely-similar one. Within the
  * evaluated buckets the canonical Opportunity Score orders; within POTENTIAL,
  * where no such score exists, the similarity signal does.
+ *
+ * Freshness (job-freshness.ts) orders WITHIN a state, never across one: an
+ * UNVERIFIED job sinks below RECENTLY_SEEN jobs of the same state, but an
+ * evaluated APPLY is never pushed below a candidate. Items without freshness
+ * rank as recently seen, so callers that do not pass it are unaffected.
  */
+const FRESHNESS_RANK: Record<JobFreshness, number> = {
+  RECENTLY_SEEN: 0,
+  UNVERIFIED: 1,
+  CLOSED: 2,
+};
+
 export function byRecommendation(
-  a: { state: RecommendationState; opportunity: number | null; matchSignal: number },
-  b: { state: RecommendationState; opportunity: number | null; matchSignal: number },
+  a: {
+    state: RecommendationState;
+    opportunity: number | null;
+    matchSignal: number;
+    freshness?: JobFreshness;
+  },
+  b: {
+    state: RecommendationState;
+    opportunity: number | null;
+    matchSignal: number;
+    freshness?: JobFreshness;
+  },
 ): number {
   const byState = STATE_RANK[a.state] - STATE_RANK[b.state];
   if (byState !== 0) return byState;
+  const byFreshness =
+    FRESHNESS_RANK[a.freshness ?? 'RECENTLY_SEEN'] -
+    FRESHNESS_RANK[b.freshness ?? 'RECENTLY_SEEN'];
+  if (byFreshness !== 0) return byFreshness;
   if (a.state === 'POTENTIAL') return b.matchSignal - a.matchSignal;
   return (b.opportunity ?? 0) - (a.opportunity ?? 0);
 }
@@ -1212,6 +1238,7 @@ export class MatchingService {
         country: string | null;
         postedAt: Date | null;
         firstSeenAt: Date;
+        lastSeenAt: Date;
         source: string | null;
         similarity: number;
         applied: boolean;
@@ -1226,7 +1253,7 @@ export class MatchingService {
       }>
     >`
       SELECT j.id, j.title, j.location, j."workMode", j.url, j.country,
-             j."postedAt", j."firstSeenAt", j.source, c.name AS company,
+             j."postedAt", j."firstSeenAt", j."lastSeenAt", j.source, c.name AS company,
              (1 - (je.vector <=> re.vector))::float8 AS similarity,
              (a.id IS NOT NULL) AS applied,
              m.verdict,
@@ -1294,6 +1321,13 @@ export class MatchingService {
           sourceTrust: r.source ? (trustMap.get(r.source) ?? null) : null,
         });
         const state = recommendationState(r.verdict, r.verdict_code, r.decided_at);
+        // The query joins on status ACTIVE, so this is RECENTLY_SEEN or
+        // UNVERIFIED. Unverified jobs stay in the feed (Browse shows them);
+        // they only sort below recently seen ones of the same state.
+        const freshness = jobFreshness({
+          status: 'ACTIVE',
+          lastSeenAt: r.lastSeenAt,
+        });
         return {
           jobId: r.id,
           title: r.title,
@@ -1303,6 +1337,8 @@ export class MatchingService {
           url: r.url,
           country: r.country,
           postedAt: r.postedAt,
+          lastSeenAt: r.lastSeenAt,
+          freshness,
           ageDays,
           fit: Math.round(r.similarity * 100),
           applied: r.applied,

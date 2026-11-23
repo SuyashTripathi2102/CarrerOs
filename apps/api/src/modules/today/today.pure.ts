@@ -45,6 +45,20 @@ export function weekMomentum(s: MomentumSignals): { level: Momentum; reason: str
   return { level, reason };
 }
 
+/**
+ * May Today say "Apply to X" about this feed item? Only for an evaluated APPLY
+ * whose job a crawl listed recently (job-freshness.ts). An UNVERIFIED APPLY,
+ * one whose source was crawled only partly or not lately, stays in Browse but is
+ * never presented as something to apply to today. A missing freshness is
+ * treated as unverified: the claim needs the evidence.
+ */
+export function isApplyToday(item: {
+  state: string;
+  freshness?: 'RECENTLY_SEEN' | 'UNVERIFIED' | 'CLOSED';
+}): boolean {
+  return item.state === 'APPLY' && item.freshness === 'RECENTLY_SEEN';
+}
+
 /** Freshness → competition read. New postings have the fewest applicants. */
 export function competitionChips(jobAgeDays: number | null): string[] {
   if (jobAgeDays == null) return [];

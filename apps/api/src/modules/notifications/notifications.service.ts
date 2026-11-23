@@ -26,6 +26,11 @@ import {
 import { InlineButton, TelegramChannel, TelegramSendError } from './channels';
 import { publicDashboardUrl } from './dashboard-url';
 import { encodeAppliedToken } from './telegram-callback';
+import {
+  jobFreshness,
+  lastSeenAge,
+  lastSeenLabel,
+} from '../../common/job-freshness';
 
 // Telegram caps a message at 4096 characters; the rest of the card needs room.
 const REASONING_MAX_CHARS = 2500;
@@ -197,6 +202,24 @@ export class NotificationsService {
     if (await this.alreadyActedOn(match.user.id, match.jobId)) {
       this.logger.log(`holding notification for "${match.job.title}" — already in your applications`);
       return false;
+    }
+
+    // Only a job a crawl listed recently is pushed as "apply" (job-freshness.ts).
+    // An UNVERIFIED job (its source crawled only partly, or not lately) and a
+    // CLOSED one are held; neither status nor verdict is touched, and the job
+    // stays visible in the app. The hold is logged: it must never be silent.
+    const now = new Date();
+    const freshness = jobFreshness(match.job, now);
+    if (freshness !== 'RECENTLY_SEEN') {
+      this.logger.log(
+        `holding notification for "${match.job.title}" — ${freshness === 'CLOSED' ? 'closed' : 'unverified'}, ${lastSeenLabel(match.job.lastSeenAt, now)}`,
+      );
+      return false;
+    }
+    if (lastSeenAge(match.job.lastSeenAt, now).clockSkew) {
+      this.logger.warn(
+        `job ${match.jobId}: lastSeenAt is in the future (clock skew?); treated as seen now`,
+      );
     }
 
     const decision: Decision = {
