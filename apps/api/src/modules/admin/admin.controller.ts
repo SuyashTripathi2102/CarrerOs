@@ -2,6 +2,7 @@ import { Controller, Get } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { CrawlStatus, JobStatus, Role } from '@prisma/client';
 import { Queue } from 'bullmq';
+import { REDIS_PROTOCOLS, requireServiceUrl } from '@careeros/shared';
 import { PrismaService } from '../../prisma/prisma.service';
 import { Roles } from '../../common/decorators/roles.decorator';
 
@@ -33,7 +34,12 @@ export class AdminController {
     private readonly prisma: PrismaService,
     config: ConfigService,
   ) {
-    this.redisUrl = config.get<string>('REDIS_URL', 'redis://localhost:6379');
+    // No default: it used to be the LIVE Redis on this machine.
+    this.redisUrl = requireServiceUrl(
+      'REDIS_URL',
+      config.get<string>('REDIS_URL'),
+      REDIS_PROTOCOLS,
+    );
   }
 
   @Get()
