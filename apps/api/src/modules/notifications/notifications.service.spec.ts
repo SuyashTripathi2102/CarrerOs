@@ -679,3 +679,40 @@ describe('freshness gate', () => {
     warn.mockRestore();
   });
 });
+
+/** Job and career-page links come from external sources: only http(s) becomes a button. */
+describe('alert buttons and link safety', () => {
+  const buttonsOf = (calls: { sends: { buttons?: unknown[][] }[] }) =>
+    (calls.sends[0]?.buttons ?? []).flat() as { text: string; url?: string }[];
+
+  it('drops the Apply button for a javascript: job link, and keeps the rest of the card', async () => {
+    const { service, calls } = build({
+      dashboard: 'https://careeros.example.com',
+      job: { url: 'javascript:alert(1)' },
+    });
+
+    await expect(service.maybeNotifyMatch('match-1')).resolves.toBe(true);
+
+    const buttons = buttonsOf(calls);
+    expect(buttons.some((b) => b.text === '🚀 Apply')).toBe(false);
+    expect(
+      buttons.some((b) =>
+        (b.url ?? '').toLowerCase().startsWith('javascript:'),
+      ),
+    ).toBe(false);
+    expect(buttons.some((b) => b.text === '📄 Details')).toBe(true);
+  });
+
+  it('keeps the Apply button for an https job link', async () => {
+    const { service, calls } = build({
+      job: { url: 'https://jobs.example.com/1' },
+    });
+
+    await expect(service.maybeNotifyMatch('match-1')).resolves.toBe(true);
+
+    expect(buttonsOf(calls)).toContainEqual({
+      text: '🚀 Apply',
+      url: 'https://jobs.example.com/1',
+    });
+  });
+});

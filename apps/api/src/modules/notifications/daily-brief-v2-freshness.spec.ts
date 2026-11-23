@@ -151,3 +151,33 @@ describe('v2 brief with freshness', () => {
     );
   });
 });
+
+describe('v2 brief: "Do today" age', () => {
+  it('shows the real age of a posting seen three days ago, not "today"', async () => {
+    const { service, sends } = build((text) =>
+      text.includes("m.verdict = 'APPLY'")
+        ? [
+            {
+              jobId: 'j-apply',
+              score: 90,
+              title: 'Three Day Role',
+              company: 'Fictional Co',
+              url: 'https://jobs.example.invalid/three-day-role',
+              location: 'Exampleville',
+              workMode: 'REMOTE',
+              fit: 88,
+              gaps: [],
+              seenAt: hoursAgo(24 * 3 + 2),
+            },
+          ]
+        : [],
+    );
+    await service.sendAll();
+
+    const lines = sends[0].split('\n');
+    const facts =
+      lines[lines.findIndex((l) => l.includes('Three Day Role')) + 1];
+    expect(facts).toContain('3d ago');
+    expect(facts).not.toContain('today');
+  });
+});

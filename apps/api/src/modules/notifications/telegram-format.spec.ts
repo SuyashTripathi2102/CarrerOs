@@ -7,6 +7,7 @@ import {
   informativeReasons,
   linkHost,
   PLACEHOLDER_TITLE,
+  safeJobUrl,
   shorten,
 } from './telegram-format';
 
@@ -282,5 +283,76 @@ describe('formatBrief', () => {
     expect(
       text.trimEnd().endsWith('🧹 <b>Large retirements (last 24 h)</b>'),
     ).toBe(true);
+  });
+});
+
+/**
+ * Job links come from external sources. Only http(s) may become a link: a
+ * `javascript:` or `data:` URL is parsed happily by URL(), and escaping the
+ * attribute does not make it safe.
+ */
+describe('safeJobUrl and link rendering', () => {
+  it.each([
+    ['javascript:', 'javascript:alert(1)'],
+    ['JAVASCRIPT: (any case)', 'JaVaScRiPt:alert(1)'],
+    ['data:', 'data:text/html,<script>alert(1)</script>'],
+    ['vbscript:', 'vbscript:msgbox(1)'],
+    ['ftp:', 'ftp://files.example.invalid/job'],
+    ['mailto:', 'mailto:jobs@example.invalid'],
+    ['unparseable', 'not a url'],
+    ['empty', ''],
+  ])('refuses %s', (_label, raw) => {
+    expect(safeJobUrl(raw)).toBeNull();
+  });
+
+  it('accepts http(s) and still removes tracking parameters', () => {
+    expect(safeJobUrl('https://jobs.example.invalid/1?utm_source=x&id=7')).toBe(
+      'https://jobs.example.invalid/1?id=7',
+    );
+    expect(safeJobUrl('http://jobs.example.invalid/2')).toBe(
+      'http://jobs.example.invalid/2',
+    );
+  });
+
+  const line = (url: string) => ({
+    title: 'Fictional Role',
+    url,
+    company: 'Fictional Co',
+    place: null,
+  });
+
+  it('renders a job with an unsafe link as plain bold text, keeping its facts', () => {
+    const text = formatDigest([line('javascript:alert(1)')]);
+    expect(text).not.toContain('<a ');
+    expect(text).not.toContain('javascript:');
+    expect(text).toContain('1. <b>Fictional Role</b>');
+    expect(text).toContain('   Fictional Co');
+  });
+
+  it('still links a job with an https link', () => {
+    expect(formatDigest([line('https://jobs.example.invalid/1')])).toContain(
+      '<a href="https://jobs.example.invalid/1"><b>Fictional Role</b></a>',
+    );
+  });
+
+  it('gives an alert with an unsafe link no link and no "Apply via" line', () => {
+    const text = formatAlert({
+      action: '✅ APPLY',
+      fitPct: 80,
+      title: 'Fictional Role',
+      applyUrl: 'data:text/html,<b>x</b>',
+      company: 'Fictional Co',
+      place: null,
+      age: 'posted today',
+      salary: null,
+      reasons: [],
+      missingSkills: [],
+      analysis: null,
+      twinCount: 1,
+    });
+    expect(text).not.toContain('<a ');
+    expect(text).not.toContain('data:');
+    expect(text).not.toContain('Apply via');
+    expect(text.split('\n')[2]).toBe('<b>Fictional Role</b>');
   });
 });

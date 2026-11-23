@@ -36,6 +36,29 @@ export function cleanJobUrl(raw: string): string {
   }
 }
 
+/** The only schemes a job link may use. */
+const SAFE_LINK_PROTOCOLS = new Set(['http:', 'https:']);
+
+/**
+ * The cleaned link, but only for an http(s) URL; null for anything else.
+ *
+ * Job URLs come from external sources, and the URL parser happily accepts
+ * `javascript:`, `data:` and the like. Escaping an attribute does not make such
+ * a link safe, so a job whose link is not http(s) is shown without one: no
+ * clickable title, no "Apply via" line and no Apply button.
+ */
+export function safeJobUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    return null;
+  }
+  if (!SAFE_LINK_PROTOCOLS.has(url.protocol) || !url.hostname) return null;
+  return cleanJobUrl(url.toString());
+}
+
 /** The link's host without "www.", or null for an unparseable URL. */
 export function linkHost(raw: string): string | null {
   try {
@@ -126,8 +149,10 @@ function jobEntry(j: JobLine, prefix: string): string[] {
     j.gaps ? gapNote(j.gaps) : null,
     j.note ? escapeHtml(j.note) : null,
   ].filter((x): x is string => !!x);
+  const href = safeJobUrl(j.url);
+  const title = `<b>${escapeHtml(j.title)}</b>`;
   return [
-    `${prefix}<a href="${escapeAttr(cleanJobUrl(j.url))}"><b>${escapeHtml(j.title)}</b></a>`,
+    `${prefix}${href ? `<a href="${escapeAttr(href)}">${title}</a>` : title}`,
     `${prefix ? '   ' : ''}${facts.join(' · ')}`,
   ];
 }
@@ -152,6 +177,10 @@ export interface AlertView {
   twinCount: number;
 }
 
+/**
+ * Telegram caps a message at 4096 characters; the analysis is kept far below
+ * that, so the rest of the card always fits.
+ */
 export const ALERT_ANALYSIS_MAX = 420;
 
 export function formatAlert(v: AlertView): string {
@@ -163,10 +192,12 @@ export function formatAlert(v: AlertView): string {
   ]
     .filter((x): x is string => !!x)
     .join(' · ');
+  const href = safeJobUrl(v.applyUrl);
+  const title = `<b>${escapeHtml(v.title)}</b>`;
   const lines = [
     `<b>${escapeHtml(v.action)}</b> · fit <b>${Math.round(v.fitPct)}%</b>`,
     ``,
-    `<a href="${escapeAttr(cleanJobUrl(v.applyUrl))}"><b>${escapeHtml(v.title)}</b></a>`,
+    href ? `<a href="${escapeAttr(href)}">${title}</a>` : title,
     facts,
   ];
   const why = informativeReasons(v.reasons);
@@ -184,7 +215,7 @@ export function formatAlert(v: AlertView): string {
       ``,
       `${v.twinCount} postings of this role at ${escapeHtml(v.company)}`,
     );
-  const host = linkHost(v.applyUrl);
+  const host = href ? linkHost(href) : null;
   if (host) lines.push(``, `Apply via ${escapeHtml(host)}`);
   return lines.join('\n');
 }

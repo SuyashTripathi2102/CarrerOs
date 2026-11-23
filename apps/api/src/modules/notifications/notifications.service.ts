@@ -32,9 +32,13 @@ import {
   lastSeenLabel,
 } from '../../common/job-freshness';
 
-// Telegram caps a message at 4096 characters; the rest of the card needs room.
 import { decide, Decision, salaryLine } from './decision';
-import { ageLabel, cleanJobUrl, formatAlert, PLACEHOLDER_TITLE } from './telegram-format';
+import {
+  ageLabel,
+  formatAlert,
+  PLACEHOLDER_TITLE,
+  safeJobUrl,
+} from './telegram-format';
 
 const RENOTIFY_SCORE_DELTA = 5; // re-notify only if the opportunity improved this much
 
@@ -684,25 +688,49 @@ export class NotificationsService {
     externalId: string;
     company: { atsProvider: string; atsIdentifier: string | null; careerPageUrl: string | null };
   }) {
-    const applyUrl = cleanJobUrl(this.applyUrlFor(job));
+    // Job and career-page links come from external sources: a link that is not
+    // http(s) gets no button at all (safeJobUrl), and the rest of the card stays.
+    const applyUrl = safeJobUrl(this.applyUrlFor(job));
 
-    const rows = [[{ text: '🚀 Apply', url: applyUrl }]];
+    const first: InlineButton[] = [];
+    if (applyUrl) first.push({ text: '🚀 Apply', url: applyUrl });
     // "Read more": full description + why + track-application, on the dashboard.
     if (this.dashboardUrl) {
-      rows[0].push({ text: '📄 Details', url: `${this.dashboardUrl}/jobs/${job.id}` });
+      first.push({
+        text: '📄 Details',
+        url: `${this.dashboardUrl}/jobs/${job.id}`,
+      });
     }
+    const rows: InlineButton[][] = first.length > 0 ? [first] : [];
     // "All openings" MUST point at the ATS board we actually crawl — not the
     // company's branded careers page, which shows different/cached jobs and
     // makes the notified job look "missing" (2026-07-09, AbhiBus report).
-    const boardUrl =
+    const boardUrl = safeJobUrl(
       boardRootUrl(job.company.atsProvider, job.company.atsIdentifier) ??
-      job.company.careerPageUrl;
+        job.company.careerPageUrl,
+    );
     if (boardUrl && boardUrl !== applyUrl) {
       rows.push([{ text: '🏢 All openings', url: boardUrl }]);
     }
     return rows;
   }
 
+  /**
+   * Records the alert in-app and pushes it, at most once per alert.
+   *
+   * One notification row per alert, created before the first send: its id is
+   * what the "Applied" button carries back (callback_data is capped at 64 bytes,
+   * so it holds this row, which resolves server-side to the user and the job —
+   * see telegram-callback.ts), and its `payload.delivery` is the alert's
+   * delivery record (alert-delivery.ts). A retry reuses the row, so the in-app
+   * list shows each alert once and a later button still resolves.
+   *
+   *   'sent'          Telegram confirmed it now (or there is no channel: in-app only);
+   *   'already-sent'  the record says it arrived earlier; nothing was sent now;
+   *   'held'          nothing was sent now: refused for good, possibly arrived,
+   *                   not yet due, in flight elsewhere, sending is held, or the
+   *                   record is malformed.
+   */
   private async deliver(
     matchId: string,
     userId: string,

@@ -342,12 +342,17 @@ export class DailyBriefService {
     } = await this.data(userId);
     const place = (j: { location: string | null; workMode: string | null }) =>
       locationTags(j.location, j.workMode) || null;
+    // One reference time for every age and freshness label in this brief.
+    const now = new Date();
     const doToday: JobLine[] = mustApply.map((j) => ({
       title: j.title,
       url: j.url,
       company: j.company,
       place: place(j),
-      age: j.seenAt ? ageLabel(new Date(j.seenAt), new Date(j.seenAt)) : null,
+      // seenAt is the posting date (or the first sighting); it is measured from `now`.
+      age: j.seenAt
+        ? ageLabel(new Date(j.seenAt), new Date(j.seenAt), now)
+        : null,
       fitPct: j.fit != null ? Number(j.fit) : null,
       gaps: Array.isArray(j.gaps) ? j.gaps : [],
     }));
@@ -374,8 +379,9 @@ export class DailyBriefService {
         company: j.company,
         place: place(j),
         note:
-          jobFreshness({ status: 'ACTIVE', lastSeenAt: j.lastSeenAt }) === 'UNVERIFIED'
-            ? `unverified, ${lastSeenLabel(j.lastSeenAt)}`
+          jobFreshness({ status: 'ACTIVE', lastSeenAt: j.lastSeenAt }, now) ===
+          'UNVERIFIED'
+            ? `unverified, ${lastSeenLabel(j.lastSeenAt, now)}`
             : null,
       })),
       closest,
