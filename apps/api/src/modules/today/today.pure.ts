@@ -4,6 +4,7 @@
  * network, no LLM, no fabricated percentages — every output is derived from
  * real, observed state so the home screen can lead with ACTION, not metrics.
  */
+import type { JobFreshness } from '../../common/job-freshness';
 
 export type Momentum = 'LOW' | 'MEDIUM' | 'HIGH' | 'VERY_HIGH';
 
@@ -54,7 +55,7 @@ export function weekMomentum(s: MomentumSignals): { level: Momentum; reason: str
  */
 export function isApplyToday(item: {
   state: string;
-  freshness?: 'RECENTLY_SEEN' | 'UNVERIFIED' | 'CLOSED';
+  freshness?: JobFreshness;
 }): boolean {
   return item.state === 'APPLY' && item.freshness === 'RECENTLY_SEEN';
 }

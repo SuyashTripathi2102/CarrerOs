@@ -205,14 +205,15 @@ export class NotificationsService {
     }
 
     // Only a job a crawl listed recently is pushed as "apply" (job-freshness.ts).
-    // An UNVERIFIED job (its source crawled only partly, or not lately) and a
-    // CLOSED one are held; neither status nor verdict is touched, and the job
-    // stays visible in the app. The hold is logged: it must never be silent.
+    // An UNVERIFIED job (its source crawled only partly, or not lately), a
+    // CLOSED one and an EXPIRED one are held; neither status nor verdict is
+    // touched, and the job stays visible in the app. The hold is logged, naming
+    // the actual state: it must never be silent.
     const now = new Date();
     const freshness = jobFreshness(match.job, now);
     if (freshness !== 'RECENTLY_SEEN') {
       this.logger.log(
-        `holding notification for "${match.job.title}" — ${freshness === 'CLOSED' ? 'closed' : 'unverified'}, ${lastSeenLabel(match.job.lastSeenAt, now)}`,
+        `holding notification for "${match.job.title}" — ${freshness.toLowerCase()}, ${lastSeenLabel(match.job.lastSeenAt, now)}`,
       );
       return false;
     }

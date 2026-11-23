@@ -35,6 +35,13 @@ describe('JobsService.get freshness', () => {
     });
   });
 
+  it('returns an EXPIRED job as EXPIRED, still reachable', async () => {
+    const job = { id: 'j5', status: 'EXPIRED', lastSeenAt: hoursAgo(1) };
+    await expect(serviceReturning(job).get('j5')).resolves.toMatchObject({
+      freshness: 'EXPIRED',
+    });
+  });
+
   it('returns a REMOVED job as CLOSED, still reachable', async () => {
     const job = { id: 'j3', status: 'REMOVED', lastSeenAt: hoursAgo(1) };
     await expect(serviceReturning(job).get('j3')).resolves.toMatchObject({

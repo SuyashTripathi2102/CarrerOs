@@ -115,6 +115,7 @@ const FRESHNESS_RANK: Record<JobFreshness, number> = {
   RECENTLY_SEEN: 0,
   UNVERIFIED: 1,
   CLOSED: 2,
+  EXPIRED: 2,
 };
 
 export function byRecommendation(

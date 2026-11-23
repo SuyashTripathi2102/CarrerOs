@@ -1,4 +1,4 @@
-import { Prisma } from '@prisma/client';
+import { Prisma, type JobStatus } from '@prisma/client';
 
 /**
  * Job freshness, phase A of stale-job suppression (23 Nov 2026).
@@ -13,8 +13,14 @@ import { Prisma } from '@prisma/client';
  *                recently. Absence is NOT evidence of closure, so nothing changes
  *                its status and it stays visible everywhere; it is only never
  *                presented as "apply today".
- * CLOSED         Not ACTIVE: reconciliation retired it after a complete crawl of
- *                its own source.
+ * CLOSED         REMOVED: reconciliation retired it after a complete crawl of its
+ *                own source no longer listed it.
+ * EXPIRED        EXPIRED: the source itself marked it closed (schema.prisma).
+ *                Nothing writes this status today; it keeps its own name rather
+ *                than being folded into CLOSED, because the evidence differs.
+ *
+ * The status mapping is exhaustive over Prisma's JobStatus: a new status fails
+ * to compile here instead of silently reading as one of the above.
  *
  * One window for TypeScript and SQL alike, so no surface can drift from another.
  */
@@ -22,7 +28,8 @@ export const FRESH_WINDOW_HOURS = 48;
 const HOUR_MS = 3_600_000;
 const FRESH_WINDOW_MS = FRESH_WINDOW_HOURS * HOUR_MS;
 
-export type JobFreshness = 'RECENTLY_SEEN' | 'UNVERIFIED' | 'CLOSED';
+export type JobFreshness =
+  'RECENTLY_SEEN' | 'UNVERIFIED' | 'CLOSED' | 'EXPIRED';
 
 export interface LastSeenAge {
   /** Whole hours since the last sighting; 0 when lastSeenAt is in the future. */
@@ -41,14 +48,26 @@ export function lastSeenAge(
 }
 
 export function jobFreshness(
-  job: { status: string; lastSeenAt: Date },
+  job: { status: JobStatus; lastSeenAt: Date },
   now: Date = new Date(),
 ): JobFreshness {
-  if (job.status !== 'ACTIVE') return 'CLOSED';
-  // A future lastSeenAt counts as seen now (age 0); lastSeenAge flags the skew.
-  return now.getTime() - job.lastSeenAt.getTime() <= FRESH_WINDOW_MS
-    ? 'RECENTLY_SEEN'
-    : 'UNVERIFIED';
+  switch (job.status) {
+    case 'ACTIVE':
+      // A future lastSeenAt counts as seen now (age 0); lastSeenAge flags the skew.
+      return now.getTime() - job.lastSeenAt.getTime() <= FRESH_WINDOW_MS
+        ? 'RECENTLY_SEEN'
+        : 'UNVERIFIED';
+    case 'REMOVED':
+      return 'CLOSED';
+    case 'EXPIRED':
+      return 'EXPIRED';
+    default: {
+      // Unreachable while the switch covers JobStatus; a new status is a
+      // compile error above. At run time, refuse rather than guess a meaning.
+      const unknown: never = job.status;
+      throw new Error(`jobFreshness: unknown job status ${String(unknown)}`);
+    }
+  }
 }
 
 /** "last seen 5 h ago", "last seen 3 days ago". Never negative. */

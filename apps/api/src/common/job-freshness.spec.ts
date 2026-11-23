@@ -34,13 +34,22 @@ describe('jobFreshness', () => {
     ).toBe('UNVERIFIED');
   });
 
-  it('is CLOSED for any status other than ACTIVE, however recent the sighting', () => {
+  it('is CLOSED for REMOVED, however recent the sighting', () => {
     expect(
       jobFreshness({ status: 'REMOVED', lastSeenAt: hoursAgo(0) }, NOW),
     ).toBe('CLOSED');
+  });
+
+  it('keeps EXPIRED as its own state (the source marked it closed), not CLOSED', () => {
     expect(
       jobFreshness({ status: 'EXPIRED', lastSeenAt: hoursAgo(1) }, NOW),
-    ).toBe('CLOSED');
+    ).toBe('EXPIRED');
+  });
+
+  it('refuses a status it does not know instead of guessing its meaning', () => {
+    expect(() =>
+      jobFreshness({ status: 'DRAFT' as never, lastSeenAt: hoursAgo(1) }, NOW),
+    ).toThrow('unknown job status DRAFT');
   });
 
   it('treats a future lastSeenAt as seen now', () => {

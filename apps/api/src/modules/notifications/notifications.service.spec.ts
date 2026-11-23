@@ -638,6 +638,22 @@ describe('freshness gate', () => {
     expect(calls.rows).toEqual([]);
   });
 
+  it('holds an APPLY whose job is EXPIRED, and says so', async () => {
+    const log = jest
+      .spyOn(Logger.prototype, 'log')
+      .mockImplementation(() => undefined);
+    const { service, calls } = build({
+      job: { status: 'EXPIRED', lastSeenAt: new Date() },
+    });
+
+    await expect(service.maybeNotifyMatch('match-1')).resolves.toBe(false);
+
+    expect(calls.sends).toEqual([]);
+    expect(calls.rows).toEqual([]);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('— expired,'));
+    log.mockRestore();
+  });
+
   it('sends an APPLY whose job was listed 47 h ago', async () => {
     const { service, calls } = build({ job: { lastSeenAt: hoursAgo(47) } });
 
