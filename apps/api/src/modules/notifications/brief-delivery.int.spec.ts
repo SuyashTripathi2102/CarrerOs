@@ -1,0 +1,255 @@
+import { Logger } from '@nestjs/common';
+import { NotificationType, PrismaClient } from '@prisma/client';
+import { randomUUID } from 'crypto';
+import { PrismaBriefDeliveryStore } from './brief-delivery';
+import { TelegramSendError } from './channels';
+import { DailyBriefService, istDay } from './daily-brief.service';
+import { NotificationsController } from './notifications.controller';
+
+/**
+ * The brief's durable delivery record against a real Postgres. "An API process" is a
+ * PrismaClient plus a DailyBriefService built on it; restarting the API is disconnecting that
+ * client and building another, so nothing survives in memory and only the database remembers.
+ * The real compose() runs (users with a primary resume, no jobs); Telegram is a fake.
+ *
+ * Needs a THROWAWAY database, never a live one:
+ *   BRIEF_INT_DATABASE_URL  the current schema (prisma migrate deploy)
+ * The database must be marked `ALTER DATABASE ... SET careeros.throwaway = 'brief'`; the suite
+ * refuses to run without that marker. Without the variable it is skipped. All data is fictional.
+ */
+const URL = process.env.BRIEF_INT_DATABASE_URL;
+const describeDb = URL ? describe : describe.skip;
+
+const atWake = new Date('2026-11-22T16:39:13Z'); // 22:09 IST
+const minutesAfterWake = (m: number) => new Date(atWake.getTime() + m * 60_000);
+const day = istDay(atWake);
+
+describeDb('the brief delivery record (real Postgres)', () => {
+  const clients: PrismaClient[] = [];
+  let db: PrismaClient;
+
+  /** The phone: who received a brief. `plan` scripts each user's next sends. */
+  function fakeTelegram(plan: Record<string, Array<'ok' | Error>> = {}) {
+    const delivered: string[] = [];
+    return {
+      delivered,
+      isConfigured: () => true,
+      send: (text: string) => {
+        const user = /Good morning ([^.\s]+)/.exec(text)?.[1] ?? text;
+        const next = plan[user]?.shift() ?? 'ok';
+        if (next === 'ok') {
+          delivered.push(user);
+          return Promise.resolve();
+        }
+        return Promise.reject(next);
+      },
+    };
+  }
+
+  function apiProcess(telegram: ReturnType<typeof fakeTelegram>) {
+    const prisma = new PrismaClient({ datasourceUrl: URL });
+    clients.push(prisma);
+    const service = new DailyBriefService(
+      prisma as never,
+      telegram as never,
+      { get: () => undefined } as never,
+    );
+    return { prisma, service, stop: () => prisma.$disconnect() };
+  }
+
+  async function userWithResume(firstName: string): Promise<string> {
+    const user = await db.user.create({
+      data: {
+        email: `${firstName}@example.invalid`,
+        name: `${firstName} Fictional`,
+      },
+    });
+    const resume = await db.resume.create({
+      data: { userId: user.id, title: 'Fictional resume', isPrimary: true },
+    });
+    const version = await db.resumeVersion.create({
+      data: {
+        resumeId: resume.id,
+        versionNumber: 1,
+        fileKey: 'fictional/resume.pdf',
+        activatedAt: new Date(),
+      },
+    });
+    await db.$executeRaw`
+      INSERT INTO resume_embeddings (id, "resumeVersionId", model, vector)
+      VALUES (${randomUUID()}, ${version.id}, 'fictional', array_fill(0.1::real, ARRAY[1536])::vector)
+    `;
+    return user.id;
+  }
+
+  async function records(userId: string) {
+    const rows = await db.notification.findMany({
+      where: { userId, type: NotificationType.DAILY_DIGEST },
+    });
+    return rows.map((r) => r.payload as { day: string; status: string });
+  }
+
+  beforeAll(async () => {
+    for (const level of ['log', 'warn', 'error'] as const) {
+      jest.spyOn(Logger.prototype, level).mockImplementation(() => undefined);
+    }
+    db = new PrismaClient({ datasourceUrl: URL });
+    const [{ marker }] = await db.$queryRaw<{ marker: string | null }[]>`
+      SELECT current_setting('careeros.throwaway', true) AS marker
+    `;
+    if (marker !== 'brief') {
+      await db.$disconnect();
+      throw new Error(
+        'refusing to run: this database is not marked as a brief throwaway',
+      );
+    }
+  });
+
+  afterAll(async () => {
+    await Promise.all(clients.map((c) => c.$disconnect()));
+    await db?.$disconnect();
+  });
+
+  beforeEach(async () => {
+    await db.$executeRaw`TRUNCATE users, companies, jobs RESTART IDENTITY CASCADE`;
+  });
+
+  afterEach(() => jest.restoreAllMocks());
+
+  it('API restart between Telegram delivering it and the worker getting the answer: the retried job in the new process sends nothing', async () => {
+    const userId = await userWithResume('Asha');
+    const telegram = fakeTelegram();
+
+    const before = apiProcess(telegram);
+    await expect(before.service.sendAll(atWake)).resolves.toEqual({
+      sent: 1,
+      skipped: 0,
+    });
+    await before.stop(); // the API restarts; its answer never reached the worker
+
+    const after = apiProcess(telegram);
+    await expect(after.service.sendAll(minutesAfterWake(1))).resolves.toEqual({
+      sent: 0,
+      skipped: 1,
+    });
+    expect(telegram.delivered).toEqual(['Asha']);
+    expect(await records(userId)).toMatchObject([{ day, status: 'SENT' }]);
+  });
+
+  it('the API died after Telegram accepted it but before SENT was written: the record stays SENDING, and nothing is resent', async () => {
+    const userId = await userWithResume('Asha');
+    const telegram = fakeTelegram();
+
+    const before = apiProcess(telegram);
+    jest
+      .spyOn(PrismaBriefDeliveryStore.prototype, 'settle')
+      .mockRejectedValueOnce(new Error('process killed'));
+    await before.service.sendAll(atWake);
+    await before.stop();
+    expect(await records(userId)).toMatchObject([{ day, status: 'SENDING' }]);
+
+    const after = apiProcess(telegram);
+    await expect(after.service.sendAll(minutesAfterWake(1))).resolves.toEqual({
+      sent: 0,
+      skipped: 1,
+    });
+    expect(telegram.delivered).toEqual(['Asha']);
+  });
+
+  it('several users: one succeeds, one fails (not sent); the retry, after a restart, sends only to the one that failed', async () => {
+    const asha = await userWithResume('Asha');
+    const ravi = await userWithResume('Ravi');
+    const telegram = fakeTelegram({
+      Ravi: [
+        new TelegramSendError('not-sent', 'Telegram not reached: EAI_AGAIN'),
+      ],
+    });
+
+    const first = apiProcess(telegram);
+    await expect(first.service.sendAll(atWake)).rejects.toThrow(
+      /not delivered to 1 user\(s\); sent 1, skipped 0: retry/,
+    );
+    await first.stop();
+    expect(telegram.delivered).toEqual(['Asha']);
+    expect(await records(ravi)).toMatchObject([{ status: 'RETRY' }]);
+
+    const retry = apiProcess(telegram);
+    await expect(retry.service.sendAll(minutesAfterWake(1))).resolves.toEqual({
+      sent: 1,
+      skipped: 1,
+    });
+    expect([...telegram.delivered].sort()).toEqual(['Asha', 'Ravi']);
+    expect(await records(asha)).toMatchObject([{ status: 'SENT' }]);
+    expect(await records(ravi)).toMatchObject([{ status: 'SENT' }]);
+  });
+
+  it('two API instances run the brief at once: one sends, the other finds the claim held and fails its job for a retry', async () => {
+    await userWithResume('Asha');
+    const telegram = fakeTelegram();
+    const a = apiProcess(telegram);
+    const b = apiProcess(telegram);
+
+    const results = await Promise.allSettled([
+      a.service.sendAll(atWake),
+      b.service.sendAll(atWake),
+    ]);
+
+    expect(telegram.delivered).toEqual(['Asha']);
+    expect(results.map((r) => r.status).sort()).toEqual([
+      'fulfilled',
+      'rejected',
+    ]);
+  });
+
+  it('the store: twenty concurrent claims from two connections grant exactly one', async () => {
+    const userId = await userWithResume('Asha');
+    const one = new PrismaBriefDeliveryStore(apiProcess(fakeTelegram()).prisma);
+    const two = new PrismaBriefDeliveryStore(apiProcess(fakeTelegram()).prisma);
+
+    const claims = await Promise.all(
+      Array.from({ length: 20 }, (_, i) =>
+        (i % 2 ? one : two).claim(userId, day, atWake),
+      ),
+    );
+
+    expect(claims.filter((c) => c.claimed)).toHaveLength(1);
+    expect(await records(userId)).toHaveLength(1);
+  });
+
+  it('the store: the next IST day is a new record', async () => {
+    const userId = await userWithResume('Asha');
+    const store = new PrismaBriefDeliveryStore(db);
+    const today = await store.claim(userId, day, atWake);
+    if (!today.claimed) throw new Error('expected a claim');
+    await store.settle(userId, day, today.token, 'SENT', atWake);
+
+    expect((await store.claim(userId, day, minutesAfterWake(60))).claimed).toBe(
+      false,
+    );
+    expect(
+      (await store.claim(userId, '2026-11-23', minutesAfterWake(600))).claimed,
+    ).toBe(true);
+    expect(await records(userId)).toHaveLength(2);
+  });
+
+  it('GET /notifications does not list the delivery records, and still lists messages', async () => {
+    const userId = await userWithResume('Asha');
+    const api = apiProcess(fakeTelegram());
+    await api.service.sendAll(atWake);
+    await db.notification.create({
+      data: {
+        userId,
+        type: NotificationType.SYSTEM,
+        payload: { text: 'fictional' },
+      },
+    });
+
+    const listed = await new NotificationsController(db as never).list(
+      { id: userId } as never,
+      false,
+    );
+
+    expect(listed.map((n) => n.type)).toEqual([NotificationType.SYSTEM]);
+    expect(await records(userId)).toHaveLength(1);
+  });
+});

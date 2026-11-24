@@ -1,4 +1,5 @@
 import { Logger } from '@nestjs/common';
+import { MemoryBriefDeliveryStore } from './brief-delivery';
 import {
   DailyBriefService,
   formatLargeRetirements,
@@ -99,6 +100,7 @@ function build(
     prisma as never,
     telegram as never,
     config as never,
+    new MemoryBriefDeliveryStore(),
   );
   // data()'s real shape: the v2 brief reads mustApply and worthALook as well.
   jest.spyOn(service, 'data').mockResolvedValue({

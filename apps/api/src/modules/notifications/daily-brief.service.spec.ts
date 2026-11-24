@@ -1,3 +1,8 @@
+import { Logger } from '@nestjs/common';
+import {
+  type BriefDeliveryStore,
+  MemoryBriefDeliveryStore,
+} from './brief-delivery';
 import { TelegramSendError, type TelegramFailure } from './channels';
 import { DailyBriefService, istDay } from './daily-brief.service';
 
@@ -127,36 +132,72 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
   const atWake = new Date('2026-11-22T16:39:13Z');
   const twoMinLater = new Date('2026-11-22T16:41:13Z');
   const nextMorning = new Date('2026-11-23T02:30:00Z'); // 08:00 IST, 23 Nov
+  const minutesAfterWake = (m: number) =>
+    new Date(atWake.getTime() + m * 60_000);
 
-  function briefService(sendResults: Array<'ok' | Error>) {
-    const sends: string[] = [];
-    const prisma = {
-      user: { findMany: () => Promise.resolve([{ id: 'user-1', name: 'U' }]) },
-    };
-    const telegram = {
+  beforeEach(() => {
+    jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  /** The phone: what each user actually received. `plan` scripts each user's next sends. */
+  function fakeTelegram(plan: Record<string, Array<'ok' | Error>> = {}) {
+    const delivered: string[] = [];
+    return {
+      delivered,
       isConfigured: () => true,
       send: (text: string) => {
-        const next = sendResults.shift() ?? 'ok';
+        const user = text.replace('brief for ', '');
+        const next = plan[user]?.shift() ?? 'ok';
         if (next === 'ok') {
-          sends.push(text);
+          delivered.push(user);
           return Promise.resolve();
         }
         return Promise.reject(next);
       },
     };
-    const config = { get: () => undefined };
+  }
+
+  /**
+   * One API process. Its service object, and anything it holds in memory, dies with it; the store
+   * stands for Postgres and survives. "Restarting the API" is building a second process on the
+   * same store.
+   */
+  function apiProcess(
+    store: BriefDeliveryStore,
+    telegram: ReturnType<typeof fakeTelegram>,
+    users = ['user-1'],
+  ) {
+    const prisma = {
+      user: {
+        findMany: () => Promise.resolve(users.map((id) => ({ id, name: 'U' }))),
+      },
+    };
     const service = new DailyBriefService(
       prisma as never,
       telegram as never,
-      config as never,
+      { get: () => undefined } as never,
+      store,
     );
     const compose = jest
       .spyOn(
-        service as unknown as { compose: () => Promise<string> },
+        service as unknown as {
+          compose: (userId: string) => Promise<string>;
+        },
         'compose',
       )
-      .mockResolvedValue('the brief');
-    return { service, sends, compose };
+      .mockImplementation((userId: string) =>
+        Promise.resolve(`brief for ${userId}`),
+      );
+    return { service, compose };
+  }
+
+  function briefService(sendResults: Array<'ok' | Error>) {
+    const telegram = fakeTelegram({ 'user-1': sendResults });
+    const store = new MemoryBriefDeliveryStore();
+    return { ...apiProcess(store, telegram), sends: telegram.delivered, store };
   }
 
   it('fails the job on a DNS failure at wake, so it is retried, and the retry delivers it once', async () => {
@@ -171,23 +212,28 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
       sent: 1,
       skipped: 0,
     });
-    expect(sends).toEqual(['the brief']);
+    expect(sends).toEqual(['user-1']);
   });
 
   it.each(['rate-limited', 'server'] as const)(
     'retries a %s failure (Telegram did not take the message)',
     async (failure) => {
-      const { service } = briefService([
+      const { service, store } = briefService([
         new TelegramSendError(failure, failure),
       ]);
       await expect(service.sendAll(atWake)).rejects.toThrow(/retry/);
+      expect([...store.records.values()][0].status).toBe('RETRY');
     },
   );
 
-  it.each(['ambiguous', 'config', 'rejected'] as const)(
-    'does not retry a %s failure (it may have arrived, or would only fail again)',
-    async (failure: TelegramFailure) => {
-      const { service, sends } = briefService([
+  it.each([
+    ['ambiguous', 'UNKNOWN'],
+    ['config', 'FAILED'],
+    ['rejected', 'FAILED'],
+  ] as const)(
+    'does not retry a %s failure (it may have arrived, or would only fail again); recorded %s',
+    async (failure: TelegramFailure, status) => {
+      const { service, sends, store } = briefService([
         new TelegramSendError(failure, failure),
       ]);
       await expect(service.sendAll(atWake)).resolves.toEqual({
@@ -195,17 +241,50 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
         skipped: 0,
       });
       expect(sends).toHaveLength(0);
+      expect([...store.records.values()][0].status).toBe(status);
     },
   );
 
-  it('does not retry an unclassified channel error (treated as possibly delivered)', async () => {
-    const { service } = briefService([
+  it('does not retry an unclassified channel error (treated as possibly delivered), and never resends it that day', async () => {
+    const { service, sends } = briefService([
       new Error('Telegram sendMessage -> 400: rejected'),
     ]);
     await expect(service.sendAll(atWake)).resolves.toEqual({
       sent: 0,
       skipped: 0,
     });
+    await expect(service.sendAll(twoMinLater)).resolves.toEqual({
+      sent: 0,
+      skipped: 1,
+    });
+    expect(sends).toHaveLength(0);
+  });
+
+  it('a timeout (ambiguous) is never resent that day, even by a later run', async () => {
+    const { service, sends } = briefService([
+      new TelegramSendError('ambiguous', 'Telegram request timed out'),
+    ]);
+    await service.sendAll(atWake);
+    await expect(service.sendAll(twoMinLater)).resolves.toEqual({
+      sent: 0,
+      skipped: 1,
+    });
+    expect(sends).toHaveLength(0);
+  });
+
+  it('a refused brief (it did not arrive) is not retried by the job, but a later run that day may send it', async () => {
+    const { service, sends } = briefService([
+      new TelegramSendError('config', 'chat not found'),
+    ]);
+    await expect(service.sendAll(atWake)).resolves.toEqual({
+      sent: 0,
+      skipped: 0,
+    });
+    await expect(service.sendAll(twoMinLater)).resolves.toEqual({
+      sent: 1,
+      skipped: 0,
+    });
+    expect(sends).toEqual(['user-1']);
   });
 
   it('retries a brief that could not be composed (nothing was sent)', async () => {
@@ -217,6 +296,19 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
       skipped: 0,
     });
     expect(sends).toHaveLength(1);
+  });
+
+  it('retries when the delivery record cannot be read (nothing was sent)', async () => {
+    const { service, sends, store } = briefService([]);
+    jest
+      .spyOn(store, 'claim')
+      .mockRejectedValueOnce(new Error('database unreachable'));
+    await expect(service.sendAll(atWake)).rejects.toThrow(/retry/);
+    expect(sends).toHaveLength(0);
+    await expect(service.sendAll(twoMinLater)).resolves.toEqual({
+      sent: 1,
+      skipped: 0,
+    });
   });
 
   it('never sends the same IST day twice: a later run that day skips the user', async () => {
@@ -240,6 +332,154 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
       skipped: 0,
     });
     expect(sends).toHaveLength(2);
+  });
+
+  it('writes no record and logs the brief, every run, when no Telegram channel is configured', async () => {
+    const store = new MemoryBriefDeliveryStore();
+    const telegram = { ...fakeTelegram(), isConfigured: () => false };
+    const { service } = apiProcess(store, telegram);
+    await expect(service.sendAll(atWake)).resolves.toEqual({
+      sent: 0,
+      skipped: 0,
+    });
+    await expect(service.sendAll(twoMinLater)).resolves.toEqual({
+      sent: 0,
+      skipped: 0,
+    });
+    expect(store.records.size).toBe(0);
+    expect(telegram.delivered).toHaveLength(0);
+  });
+
+  describe('API restart (the guard is durable, not in process memory)', () => {
+    it('Telegram delivered it and the API restarted before the worker got the answer: the retried job, in the new process, does not send it again', async () => {
+      const store = new MemoryBriefDeliveryStore();
+      const telegram = fakeTelegram();
+      const before = apiProcess(store, telegram);
+      await before.service.sendAll(atWake);
+      expect(telegram.delivered).toEqual(['user-1']);
+
+      // The process dies with its answer unsent; the worker sees a failed job, BullMQ retries it.
+      const after = apiProcess(store, telegram);
+      await expect(after.service.sendAll(minutesAfterWake(1))).resolves.toEqual(
+        { sent: 0, skipped: 1 },
+      );
+      expect(telegram.delivered).toEqual(['user-1']);
+      expect(after.compose).not.toHaveBeenCalled();
+    });
+
+    it('the API died after Telegram accepted it but before SENT was recorded: the record stays SENDING and the retry does not resend (possibly lost, never duplicated)', async () => {
+      const store = new MemoryBriefDeliveryStore();
+      const telegram = fakeTelegram();
+      const before = apiProcess(store, telegram);
+      // The process stops right at the write of SENT: that write never lands.
+      jest
+        .spyOn(store, 'settle')
+        .mockRejectedValueOnce(new Error('process killed'));
+      await before.service.sendAll(atWake);
+      expect([...store.records.values()][0].status).toBe('SENDING');
+
+      const after = apiProcess(store, telegram);
+      await expect(after.service.sendAll(minutesAfterWake(1))).resolves.toEqual(
+        { sent: 0, skipped: 1 },
+      );
+      expect(telegram.delivered).toEqual(['user-1']);
+    });
+
+    it('the API died after claiming but before sending: a retry inside the stale window waits (job fails again), a later one sends it once', async () => {
+      const store = new MemoryBriefDeliveryStore();
+      const telegram = fakeTelegram();
+      // The dead process got as far as the claim.
+      await store.claim('user-1', istDay(atWake), atWake);
+
+      const after = apiProcess(store, telegram);
+      await expect(after.service.sendAll(minutesAfterWake(1))).rejects.toThrow(
+        /retry/,
+      );
+      expect(telegram.delivered).toHaveLength(0);
+      await expect(after.service.sendAll(minutesAfterWake(7))).resolves.toEqual(
+        { sent: 1, skipped: 0 },
+      );
+      expect(telegram.delivered).toEqual(['user-1']);
+    });
+
+    it('an attempt that was only slow, not dead, does not send after another attempt took over its stale claim', async () => {
+      const store = new MemoryBriefDeliveryStore();
+      const telegram = fakeTelegram();
+      const slow = apiProcess(store, telegram);
+      let finishComposing: (text: string) => void = () => undefined;
+      slow.compose.mockImplementationOnce(
+        () => new Promise<string>((done) => (finishComposing = done)),
+      );
+      const slowRun = slow.service.sendAll(atWake);
+      await new Promise((r) => setImmediate(r));
+
+      const other = apiProcess(store, telegram);
+      await expect(other.service.sendAll(minutesAfterWake(6))).resolves.toEqual(
+        { sent: 1, skipped: 0 },
+      );
+
+      finishComposing('brief for user-1');
+      await expect(slowRun).resolves.toEqual({ sent: 0, skipped: 1 });
+      expect(telegram.delivered).toEqual(['user-1']);
+    });
+  });
+
+  describe('several users', () => {
+    it('one user succeeds and another fails: the job fails, and its retry sends only to the one that failed', async () => {
+      const store = new MemoryBriefDeliveryStore();
+      const telegram = fakeTelegram({
+        'user-2': [
+          new TelegramSendError('not-sent', 'Telegram not reached: EAI_AGAIN'),
+        ],
+      });
+      const first = apiProcess(store, telegram, ['user-1', 'user-2']);
+      await expect(first.service.sendAll(atWake)).rejects.toThrow(
+        /not delivered to 1 user\(s\); sent 1, skipped 0: retry/,
+      );
+      expect(telegram.delivered).toEqual(['user-1']);
+
+      await expect(first.service.sendAll(twoMinLater)).resolves.toEqual({
+        sent: 1,
+        skipped: 1,
+      });
+      expect(telegram.delivered).toEqual(['user-1', 'user-2']);
+    });
+
+    it('the same, with the API restarted between the attempt and its retry', async () => {
+      const store = new MemoryBriefDeliveryStore();
+      const telegram = fakeTelegram({
+        'user-2': [new TelegramSendError('server', 'Telegram 502')],
+      });
+      await expect(
+        apiProcess(store, telegram, ['user-1', 'user-2']).service.sendAll(
+          atWake,
+        ),
+      ).rejects.toThrow(/retry/);
+
+      const restarted = apiProcess(store, telegram, ['user-1', 'user-2']);
+      await expect(
+        restarted.service.sendAll(minutesAfterWake(1)),
+      ).resolves.toEqual({ sent: 1, skipped: 1 });
+      expect(telegram.delivered).toEqual(['user-1', 'user-2']);
+    });
+
+    it('a user whose send timed out (it may have arrived) is not resent when the job retries for another user, in the same process', async () => {
+      const store = new MemoryBriefDeliveryStore();
+      const telegram = fakeTelegram({
+        'user-2': [new TelegramSendError('not-sent', 'EAI_AGAIN')],
+        'user-3': [new TelegramSendError('ambiguous', 'timed out')],
+      });
+      const api = apiProcess(store, telegram, ['user-1', 'user-2', 'user-3']);
+      await expect(api.service.sendAll(atWake)).rejects.toThrow(
+        /not delivered to 1 user\(s\)/,
+      );
+
+      await expect(api.service.sendAll(twoMinLater)).resolves.toEqual({
+        sent: 1,
+        skipped: 2,
+      });
+      expect(telegram.delivered).toEqual(['user-1', 'user-2']);
+    });
   });
 });
 

@@ -1,6 +1,8 @@
 import {
+  Inject,
   Injectable,
   Logger,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -13,6 +15,12 @@ import { activeVersionSql, notActedOnSql } from '../matching/active-resume.sql';
 import { locationTags } from '../matching/location-filter';
 import { opportunityScore, type HiringTrend } from '../matching/opportunity-score';
 import { TelegramChannel, TelegramSendError } from './channels';
+import {
+  type BriefClaim,
+  type BriefDeliveryStore,
+  type BriefOutcome,
+  PrismaBriefDeliveryStore,
+} from './brief-delivery';
 import { publicDashboardUrl } from './dashboard-url';
 import {
   ageLabel,
@@ -60,6 +68,24 @@ export function briefFailureIsRetryable(
       err.failure === 'server')
   );
 }
+
+/** What the brief's delivery record says after a failed attempt (see brief-delivery.ts). */
+export function briefOutcomeOf(
+  err: unknown,
+  sendAttempted: boolean,
+): BriefOutcome {
+  if (briefFailureIsRetryable(err, sendAttempted)) return 'RETRY';
+  if (
+    err instanceof TelegramSendError &&
+    (err.failure === 'config' || err.failure === 'rejected')
+  )
+    return 'FAILED';
+  // 'ambiguous', or an unclassified error after the send began: it may have arrived.
+  return 'UNKNOWN';
+}
+
+/** DI token for the brief's delivery-record store; Postgres unless a test supplies another. */
+export const BRIEF_DELIVERY_STORE = Symbol('BRIEF_DELIVERY_STORE');
 const LARGE_RETIREMENT_LINES = 5;
 
 export interface LargeRetirement {
@@ -85,7 +111,11 @@ export class DailyBriefService {
     private readonly prisma: PrismaService,
     private readonly telegram: TelegramChannel,
     config: ConfigService,
+    @Optional()
+    @Inject(BRIEF_DELIVERY_STORE)
+    deliveries?: BriefDeliveryStore,
   ) {
+    this.deliveries = deliveries ?? new PrismaBriefDeliveryStore(prisma);
     this.dashboardUrl = publicDashboardUrl(config.get<string>('DASHBOARD_URL'));
     this.largeRetirementsOn = parseRetirementDropGuard(
       config.get<string>(RETIREMENT_DROP_GUARD),
@@ -94,8 +124,8 @@ export class DailyBriefService {
 
   private readonly dashboardUrl: string | null;
   private readonly largeRetirementsOn: boolean;
-  /** userId -> the IST day their scheduled brief last went out, so a retried job never repeats it. */
-  private readonly briefSentOn = new Map<string, string>();
+  /** The durable per-user, per-IST-day delivery record of the scheduled brief. */
+  private readonly deliveries: BriefDeliveryStore;
 
   /**
    * Midday CONSIDER digest (notification policy, 2026-07-09): APPLY jobs push
@@ -212,12 +242,16 @@ export class DailyBriefService {
   }
 
   /**
-   * Compose + send the brief for every user with a parsed primary resume, at most once per IST day.
+   * Compose + send the brief for every user with a parsed primary resume: at most one brief per
+   * user per IST day, across API restarts and instances (the durable record in brief-delivery.ts).
    *
-   * If any user's brief certainly did not arrive (see briefFailureIsRetryable), this throws after
-   * trying everyone, so the worker's job fails and BullMQ retries it; users already served today
-   * are skipped on the retry. On 22 Nov 2026 the brief that fired as the laptop woke failed on
-   * DNS (EAI_AGAIN) and was lost, because the failure was logged and the job still succeeded.
+   * If any user's brief certainly did not arrive (see briefFailureIsRetryable), or another attempt
+   * still holds a user's claim, this throws after trying everyone, so the worker's job fails and
+   * BullMQ retries it. A retry skips every user whose record says sent or possibly sent.
+   * On 22 Nov 2026 the brief that fired as the laptop woke failed on DNS (EAI_AGAIN) and was lost,
+   * because the failure was logged and the job still succeeded.
+   *
+   * Without a Telegram channel the brief is only logged, every run, and no record is written.
    */
   async sendAll(
     now: Date = new Date(),
@@ -230,34 +264,67 @@ export class DailyBriefService {
     });
 
     const today = istDay(now);
+    const configured = this.telegram.isConfigured();
     let sent = 0;
     let skipped = 0;
     let retryable = 0;
     for (const user of users) {
-      if (this.briefSentOn.get(user.id) === today) {
-        skipped++;
-        continue;
-      }
+      let claim: Extract<BriefClaim, { claimed: true }> | null = null;
       let sendAttempted = false;
       try {
-        const text = await this.compose(user.id, user.name);
-        if (this.telegram.isConfigured()) {
-          sendAttempted = true;
-          await this.telegram.send(text, {
-            buttons: this.dashboardUrl
-              ? [[{ text: '📊 Open Mission Control', url: this.dashboardUrl }]]
-              : undefined,
-          });
-          this.briefSentOn.set(user.id, today);
-          sent++;
-        } else {
-          this.logger.log(`[daily-brief]\n${text.replace(/<[^>]+>/g, '')}`);
+        if (configured) {
+          const got = await this.deliveries.claim(user.id, today, now);
+          if (!got.claimed) {
+            skipped++;
+            if (got.reason === 'in-progress') {
+              // Another attempt holds it. Retry later: by then it has sent, or its claim is stale.
+              retryable++;
+              this.logger.warn(
+                `daily brief for ${user.id}: another attempt holds today's claim (will retry)`,
+              );
+            } else if (got.reason !== 'already-sent') {
+              this.logger.warn(
+                `daily brief for ${user.id}: ${got.reason} earlier today; not sent again`,
+              );
+            }
+            continue;
+          }
+          claim = got;
         }
+        const text = await this.compose(user.id, user.name);
+        if (!claim) {
+          this.logger.log(`[daily-brief]\n${text.replace(/<[^>]+>/g, '')}`);
+          continue;
+        }
+        if (
+          !(await this.deliveries.markSending(
+            user.id,
+            today,
+            claim.token,
+            new Date(),
+          ))
+        ) {
+          // A later attempt took over a claim it judged stale; that attempt sends, not this one.
+          skipped++;
+          this.logger.warn(
+            `daily brief for ${user.id}: claim taken over; not sent by this attempt`,
+          );
+          continue;
+        }
+        sendAttempted = true;
+        await this.telegram.send(text, {
+          buttons: this.dashboardUrl
+            ? [[{ text: '📊 Open Mission Control', url: this.dashboardUrl }]]
+            : undefined,
+        });
+        sent++;
+        await this.settleBrief(user.id, today, claim.token, 'SENT');
       } catch (err) {
-        const again = briefFailureIsRetryable(err, sendAttempted);
-        if (again) retryable++;
+        const outcome = briefOutcomeOf(err, sendAttempted);
+        if (outcome === 'RETRY') retryable++;
+        if (claim) await this.settleBrief(user.id, today, claim.token, outcome);
         this.logger.error(
-          `daily brief failed for ${user.id}${again ? ' (will retry)' : ''}: ${err instanceof Error ? err.message : err}`,
+          `daily brief failed for ${user.id}${outcome === 'RETRY' ? ' (will retry)' : ` (${outcome})`}: ${err instanceof Error ? err.message : err}`,
         );
       }
     }
@@ -267,6 +334,25 @@ export class DailyBriefService {
       );
     }
     return { sent, skipped };
+  }
+
+  /**
+   * Records an attempt's outcome. A failure to record is logged, never thrown: the record then
+   * stays SENDING (never resent) after a send, or PENDING (claimable once stale) before one.
+   */
+  private async settleBrief(
+    userId: string,
+    day: string,
+    token: string,
+    outcome: BriefOutcome,
+  ): Promise<void> {
+    try {
+      await this.deliveries.settle(userId, day, token, outcome, new Date());
+    } catch (err) {
+      this.logger.error(
+        `daily brief for ${userId}: outcome ${outcome} not recorded (${err instanceof Error ? err.message : err})`,
+      );
+    }
   }
 
   /** Structured brief — consumed by the Telegram formatter AND the dashboard. */
