@@ -215,18 +215,19 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
     expect(sends).toEqual(['user-1']);
   });
 
-  it.each(['rate-limited', 'server'] as const)(
-    'retries a %s failure (Telegram did not take the message)',
-    async (failure) => {
-      const { service, store } = briefService([
-        new TelegramSendError(failure, failure),
-      ]);
-      await expect(service.sendAll(atWake)).rejects.toThrow(/retry/);
-      expect([...store.records.values()][0].status).toBe('RETRY');
-    },
-  );
+  const statusOf = (store: MemoryBriefDeliveryStore) =>
+    store.record('user-1', istDay(atWake))?.status;
+
+  it('retries a rate-limited failure (Telegram refused the request: 429)', async () => {
+    const { service, store } = briefService([
+      new TelegramSendError('rate-limited', 'Too Many Requests', 429, 30),
+    ]);
+    await expect(service.sendAll(atWake)).rejects.toThrow(/retry/);
+    expect(statusOf(store)).toBe('RETRY');
+  });
 
   it.each([
+    ['server', 'UNKNOWN'],
     ['ambiguous', 'UNKNOWN'],
     ['config', 'FAILED'],
     ['rejected', 'FAILED'],
@@ -241,7 +242,7 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
         skipped: 0,
       });
       expect(sends).toHaveLength(0);
-      expect([...store.records.values()][0].status).toBe(status);
+      expect(statusOf(store)).toBe(status);
     },
   );
 
@@ -260,10 +261,14 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
     expect(sends).toHaveLength(0);
   });
 
-  it('a timeout (ambiguous) is never resent that day, even by a later run', async () => {
-    const { service, sends } = briefService([
-      new TelegramSendError('ambiguous', 'Telegram request timed out'),
-    ]);
+  it.each([
+    ['a timeout (ambiguous)', new TelegramSendError('ambiguous', 'timed out')],
+    [
+      'a 5xx (Telegram may have taken it before failing)',
+      new TelegramSendError('server', 'Bad Gateway', 502),
+    ],
+  ])('%s is never resent that day, even by a later run', async (_, error) => {
+    const { service, sends } = briefService([error]);
     await service.sendAll(atWake);
     await expect(service.sendAll(twoMinLater)).resolves.toEqual({
       sent: 0,
@@ -346,7 +351,7 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
       sent: 0,
       skipped: 0,
     });
-    expect(store.records.size).toBe(0);
+    expect(store.rows).toHaveLength(0);
     expect(telegram.delivered).toHaveLength(0);
   });
 
@@ -376,7 +381,7 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
         .spyOn(store, 'settle')
         .mockRejectedValueOnce(new Error('process killed'));
       await before.service.sendAll(atWake);
-      expect([...store.records.values()][0].status).toBe('SENDING');
+      expect(statusOf(store)).toBe('SENDING');
 
       const after = apiProcess(store, telegram);
       await expect(after.service.sendAll(minutesAfterWake(1))).resolves.toEqual(
@@ -424,6 +429,65 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
     });
   });
 
+  describe('a delivery record that cannot be read holds the brief (fail closed)', () => {
+    const day = istDay(atWake);
+    const stored = (store: MemoryBriefDeliveryStore, payload: unknown) => {
+      store.rows.push({
+        id: 'row-old',
+        userId: 'user-1',
+        payload,
+        createdAt: new Date(),
+      });
+    };
+
+    it.each([
+      ['no token', { kind: 'daily-brief', day, status: 'SENT' }],
+      [
+        'an unknown status',
+        {
+          kind: 'daily-brief',
+          day,
+          status: 'DELIVERED?',
+          token: 't',
+          claimedAt: atWake.toISOString(),
+          updatedAt: atWake.toISOString(),
+          attempts: 1,
+        },
+      ],
+      [
+        'a recent record whose day is unreadable',
+        { kind: 'daily-brief', status: 'SENT' },
+      ],
+    ])(
+      '%s: nothing is sent, no second record is made, and the row is left as it was',
+      async (_, payload) => {
+        const store = new MemoryBriefDeliveryStore();
+        stored(store, payload);
+        const before = JSON.stringify(store.rows);
+        const telegram = fakeTelegram();
+        const { service, compose } = apiProcess(store, telegram);
+
+        await expect(service.sendAll(atWake)).resolves.toEqual({
+          sent: 0,
+          skipped: 1,
+        });
+        expect(telegram.delivered).toHaveLength(0);
+        expect(compose).not.toHaveBeenCalled();
+        expect(JSON.stringify(store.rows)).toBe(before);
+      },
+    );
+
+    it("a malformed record of another day does not hold today's brief", async () => {
+      const store = new MemoryBriefDeliveryStore();
+      stored(store, { kind: 'daily-brief', day: '2026-11-21', status: '??' });
+      const telegram = fakeTelegram();
+      await expect(
+        apiProcess(store, telegram).service.sendAll(atWake),
+      ).resolves.toEqual({ sent: 1, skipped: 0 });
+      expect(telegram.delivered).toEqual(['user-1']);
+    });
+  });
+
   describe('several users', () => {
     it('one user succeeds and another fails: the job fails, and its retry sends only to the one that failed', async () => {
       const store = new MemoryBriefDeliveryStore();
@@ -448,7 +512,7 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
     it('the same, with the API restarted between the attempt and its retry', async () => {
       const store = new MemoryBriefDeliveryStore();
       const telegram = fakeTelegram({
-        'user-2': [new TelegramSendError('server', 'Telegram 502')],
+        'user-2': [new TelegramSendError('rate-limited', 'Too Many Requests')],
       });
       await expect(
         apiProcess(store, telegram, ['user-1', 'user-2']).service.sendAll(

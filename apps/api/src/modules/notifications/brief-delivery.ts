@@ -32,6 +32,9 @@ import { randomUUID } from 'crypto';
  *   FAILED   Telegram refused it (bot or chat misconfigured, message rejected),
  *            so it did not arrive. The job does not retry it (it would only
  *            fail again), but a later run that day may send it: no duplicate.
+ *
+ * A record that cannot be read (see resolveDayRecord) holds that day's brief:
+ * it is never treated as "no record", never overwritten, and nothing is sent.
  */
 export type BriefDeliveryStatus =
   'PENDING' | 'SENDING' | 'SENT' | 'RETRY' | 'UNKNOWN' | 'FAILED';
@@ -55,7 +58,7 @@ export interface BriefRecord {
 
 /** What a new attempt may do, given the day's record. */
 export type ClaimDecision =
-  'claim' | 'already-sent' | 'possibly-sent' | 'in-progress';
+  'claim' | 'already-sent' | 'possibly-sent' | 'in-progress' | 'malformed';
 
 export function claimDecision(
   record: Pick<BriefRecord, 'status' | 'claimedAt'> | null,
@@ -84,7 +87,11 @@ export function claimDecision(
 
 export type BriefClaim =
   | { claimed: true; recordId: string; token: string }
-  | { claimed: false; reason: Exclude<ClaimDecision, 'claim'> };
+  | {
+      claimed: false;
+      reason: Exclude<ClaimDecision, 'claim'>;
+      problem?: string;
+    };
 
 export type BriefOutcome = 'SENT' | 'RETRY' | 'UNKNOWN' | 'FAILED';
 
@@ -107,11 +114,113 @@ export interface BriefDeliveryStore {
   ): Promise<void>;
 }
 
-function asRecord(payload: unknown): BriefRecord | null {
-  const p = payload as Partial<BriefRecord> | null;
-  if (!p || p.kind !== BRIEF_KIND || typeof p.day !== 'string') return null;
-  return p as BriefRecord;
+const STATUSES: readonly BriefDeliveryStatus[] = [
+  'PENDING',
+  'SENDING',
+  'SENT',
+  'RETRY',
+  'UNKNOWN',
+  'FAILED',
+];
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+const isTime = (v: unknown) =>
+  typeof v === 'string' && !Number.isNaN(Date.parse(v));
+
+/** Reads a stored payload as a brief record, checking every field. */
+export function parseBriefRecord(
+  payload: unknown,
+): { ok: true; record: BriefRecord } | { ok: false; problem: string } {
+  if (!isObject(payload)) return { ok: false, problem: 'not an object' };
+  const p = payload;
+  if (p.kind !== BRIEF_KIND) return { ok: false, problem: 'kind' };
+  if (typeof p.day !== 'string' || !DAY.test(p.day))
+    return { ok: false, problem: 'day' };
+  if (!STATUSES.includes(p.status as BriefDeliveryStatus))
+    return { ok: false, problem: 'status' };
+  if (typeof p.token !== 'string' || p.token.length === 0)
+    return { ok: false, problem: 'token' };
+  if (!isTime(p.claimedAt)) return { ok: false, problem: 'claimedAt' };
+  if (!isTime(p.updatedAt)) return { ok: false, problem: 'updatedAt' };
+  if (!Number.isInteger(p.attempts) || (p.attempts as number) < 1)
+    return { ok: false, problem: 'attempts' };
+  return { ok: true, record: p as unknown as BriefRecord };
 }
+
+/** How far back a brief record whose day cannot be read still holds today's brief. */
+export const UNREADABLE_DAY_WINDOW_MS = 48 * 3_600_000;
+
+export interface StoredRow {
+  id: string;
+  payload: unknown;
+  createdAt: Date;
+}
+
+export type DayRecord =
+  | { kind: 'none' }
+  | { kind: 'one'; id: string; record: BriefRecord }
+  | { kind: 'malformed'; problem: string };
+
+/**
+ * The record of `day` among a user's brief rows (kind 'daily-brief'), failing closed:
+ * - a row for `day` that does not read as a full record holds the brief (never "no record",
+ *   which would let a second claim, and a resend, through);
+ * - so does a row created within UNREADABLE_DAY_WINDOW_MS whose day cannot be read: it may be
+ *   today's (today's record is always created today);
+ * - so do two rows for one day, which the lock should make impossible.
+ * Rows of another readable day are ignored, even if otherwise malformed.
+ */
+export function resolveDayRecord(
+  rows: StoredRow[],
+  day: string,
+  wallNow: Date,
+): DayRecord {
+  const found: { id: string; record: BriefRecord }[] = [];
+  for (const row of rows) {
+    const p = row.payload;
+    if (!isObject(p) || p.kind !== BRIEF_KIND) continue;
+    const rowDay = typeof p.day === 'string' && DAY.test(p.day) ? p.day : null;
+    if (rowDay === null) {
+      if (
+        wallNow.getTime() - row.createdAt.getTime() <=
+        UNREADABLE_DAY_WINDOW_MS
+      )
+        return {
+          kind: 'malformed',
+          problem: `record ${row.id}: day unreadable`,
+        };
+      continue;
+    }
+    if (rowDay !== day) continue;
+    const read = parseBriefRecord(p);
+    if (!read.ok)
+      return {
+        kind: 'malformed',
+        problem: `record ${row.id}: ${read.problem}`,
+      };
+    found.push({ id: row.id, record: read.record });
+  }
+  if (found.length > 1)
+    return { kind: 'malformed', problem: `${found.length} records for ${day}` };
+  return found.length === 1 ? { kind: 'one', ...found[0] } : { kind: 'none' };
+}
+
+/**
+ * Prisma filter for every notification except the brief's delivery records: DAILY_DIGEST rows
+ * whose payload.kind is 'daily-brief'. Any other DAILY_DIGEST row stays visible, including one
+ * with no `kind` or a non-object payload. The last branch is needed: in SQL, a missing kind makes
+ * "kind = 'daily-brief'" NULL rather than false, so NOT(...) alone would hide those rows too
+ * (checked on Postgres: without it, 3 of 7 such rows were hidden).
+ */
+export const NOT_BRIEF_RECORD: Prisma.NotificationWhereInput = {
+  OR: [
+    { type: { not: NotificationType.DAILY_DIGEST } },
+    { NOT: { payload: { path: ['kind'], equals: BRIEF_KIND } } },
+    { payload: { path: ['kind'], equals: Prisma.AnyNull } },
+  ],
+};
 
 function claimedRecord(day: string, now: Date, attempts: number): BriefRecord {
   const at = now.toISOString();
@@ -143,30 +252,42 @@ export class PrismaBriefDeliveryStore implements BriefDeliveryStore {
   private async locked<T>(
     userId: string,
     day: string,
-    fn: (tx: Tx, row: { id: string; record: BriefRecord } | null) => Promise<T>,
+    fn: (tx: Tx, current: DayRecord) => Promise<T>,
   ): Promise<T> {
     return this.prisma.$transaction(async (tx) => {
       const key = `careeros-brief:${userId}:${day}`;
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
-      const found = await tx.notification.findFirst({
+      const wallNow = new Date();
+      // This day's rows, and any recent row whose day may be unreadable (resolveDayRecord).
+      const rows = await tx.notification.findMany({
         where: {
           userId,
           type: NotificationType.DAILY_DIGEST,
-          AND: [
-            { payload: { path: ['kind'], equals: BRIEF_KIND } },
+          payload: { path: ['kind'], equals: BRIEF_KIND },
+          OR: [
             { payload: { path: ['day'], equals: day } },
+            {
+              createdAt: {
+                gte: new Date(wallNow.getTime() - UNREADABLE_DAY_WINDOW_MS),
+              },
+            },
           ],
         },
-        orderBy: { createdAt: 'asc' },
-        select: { id: true, payload: true },
+        select: { id: true, payload: true, createdAt: true },
       });
-      const record = found ? asRecord(found.payload) : null;
-      return fn(tx, found && record ? { id: found.id, record } : null);
+      return fn(tx, resolveDayRecord(rows, day, wallNow));
     });
   }
 
   async claim(userId: string, day: string, now: Date): Promise<BriefClaim> {
-    return this.locked(userId, day, async (tx, row) => {
+    return this.locked(userId, day, async (tx, current) => {
+      if (current.kind === 'malformed')
+        return {
+          claimed: false,
+          reason: 'malformed',
+          problem: current.problem,
+        };
+      const row = current.kind === 'one' ? current : null;
       const decision = claimDecision(row?.record ?? null, now);
       if (decision !== 'claim') return { claimed: false, reason: decision };
       const record = claimedRecord(day, now, (row?.record.attempts ?? 0) + 1);
@@ -196,7 +317,11 @@ export class PrismaBriefDeliveryStore implements BriefDeliveryStore {
     now: Date,
   ): Promise<boolean> {
     return this.locked(userId, day, async (tx, row) => {
-      if (!row || row.record.token !== token || row.record.status !== 'PENDING')
+      if (
+        row.kind !== 'one' ||
+        row.record.token !== token ||
+        row.record.status !== 'PENDING'
+      )
         return false;
       const payload = {
         ...row.record,
@@ -219,7 +344,7 @@ export class PrismaBriefDeliveryStore implements BriefDeliveryStore {
     now: Date,
   ): Promise<void> {
     await this.locked(userId, day, async (tx, row) => {
-      if (!row || row.record.token !== token) return;
+      if (row.kind !== 'one' || row.record.token !== token) return;
       const payload = {
         ...row.record,
         status: outcome,
@@ -233,21 +358,60 @@ export class PrismaBriefDeliveryStore implements BriefDeliveryStore {
   }
 }
 
-/** In-memory store with the same rules, for unit tests ("a restart" = a new service, same store). */
+/**
+ * In-memory store with the same rules (it resolves records with resolveDayRecord too), for unit
+ * tests: "a restart" is a new service on the same store. `rows` holds raw payloads, so a test
+ * can store a malformed one.
+ */
 export class MemoryBriefDeliveryStore implements BriefDeliveryStore {
-  readonly records = new Map<string, BriefRecord>();
-  private key = (userId: string, day: string) => `${userId}|${day}`;
+  readonly rows: (StoredRow & { userId: string })[] = [];
+  private nextId = 1;
+
+  private current(userId: string, day: string): DayRecord {
+    return resolveDayRecord(
+      this.rows.filter((r) => r.userId === userId),
+      day,
+      new Date(),
+    );
+  }
+
+  private write(id: string, payload: BriefRecord) {
+    const row = this.rows.find((r) => r.id === id);
+    if (row) row.payload = payload;
+  }
+
+  /** The record of (user, day), for assertions. */
+  record(userId: string, day: string): BriefRecord | null {
+    const c = this.current(userId, day);
+    return c.kind === 'one' ? c.record : null;
+  }
 
   claim(userId: string, day: string, now: Date): Promise<BriefClaim> {
-    const existing = this.records.get(this.key(userId, day)) ?? null;
-    const decision = claimDecision(existing, now);
+    const c = this.current(userId, day);
+    if (c.kind === 'malformed')
+      return Promise.resolve({
+        claimed: false,
+        reason: 'malformed',
+        problem: c.problem,
+      });
+    const existing = c.kind === 'one' ? c : null;
+    const decision = claimDecision(existing?.record ?? null, now);
     if (decision !== 'claim')
       return Promise.resolve({ claimed: false, reason: decision });
-    const record = claimedRecord(day, now, (existing?.attempts ?? 0) + 1);
-    this.records.set(this.key(userId, day), record);
+    const record = claimedRecord(
+      day,
+      now,
+      (existing?.record.attempts ?? 0) + 1,
+    );
+    let id = existing?.id;
+    if (id) this.write(id, record);
+    else {
+      id = `row-${this.nextId++}`;
+      this.rows.push({ id, userId, payload: record, createdAt: new Date() });
+    }
     return Promise.resolve({
       claimed: true,
-      recordId: this.key(userId, day),
+      recordId: id,
       token: record.token,
     });
   }
@@ -258,11 +422,15 @@ export class MemoryBriefDeliveryStore implements BriefDeliveryStore {
     token: string,
     now: Date,
   ): Promise<boolean> {
-    const r = this.records.get(this.key(userId, day));
-    if (!r || r.token !== token || r.status !== 'PENDING')
+    const c = this.current(userId, day);
+    if (
+      c.kind !== 'one' ||
+      c.record.token !== token ||
+      c.record.status !== 'PENDING'
+    )
       return Promise.resolve(false);
-    this.records.set(this.key(userId, day), {
-      ...r,
+    this.write(c.id, {
+      ...c.record,
       status: 'SENDING',
       updatedAt: now.toISOString(),
     });
@@ -276,10 +444,10 @@ export class MemoryBriefDeliveryStore implements BriefDeliveryStore {
     outcome: BriefOutcome,
     now: Date,
   ): Promise<void> {
-    const r = this.records.get(this.key(userId, day));
-    if (r && r.token === token) {
-      this.records.set(this.key(userId, day), {
-        ...r,
+    const c = this.current(userId, day);
+    if (c.kind === 'one' && c.record.token === token) {
+      this.write(c.id, {
+        ...c.record,
         status: outcome,
         updatedAt: now.toISOString(),
       });

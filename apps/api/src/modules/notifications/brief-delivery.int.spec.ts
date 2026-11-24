@@ -1,10 +1,11 @@
 import { Logger } from '@nestjs/common';
-import { NotificationType, PrismaClient } from '@prisma/client';
+import { NotificationType, Prisma, PrismaClient } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { PrismaBriefDeliveryStore } from './brief-delivery';
 import { TelegramSendError } from './channels';
 import { DailyBriefService, istDay } from './daily-brief.service';
 import { NotificationsController } from './notifications.controller';
+import { countNotificationsSince } from '../admin/admin.controller';
 
 /**
  * The brief's durable delivery record against a real Postgres. "An API process" is a
@@ -82,9 +83,14 @@ describeDb('the brief delivery record (real Postgres)', () => {
     return user.id;
   }
 
+  /** The user's brief delivery records (DAILY_DIGEST rows of kind 'daily-brief'). */
   async function records(userId: string) {
     const rows = await db.notification.findMany({
-      where: { userId, type: NotificationType.DAILY_DIGEST },
+      where: {
+        userId,
+        type: NotificationType.DAILY_DIGEST,
+        payload: { path: ['kind'], equals: 'daily-brief' },
+      },
     });
     return rows.map((r) => r.payload as { day: string; status: string });
   }
@@ -232,24 +238,101 @@ describeDb('the brief delivery record (real Postgres)', () => {
     expect(await records(userId)).toHaveLength(2);
   });
 
-  it('GET /notifications does not list the delivery records, and still lists messages', async () => {
+  it('a 5xx after sending (Telegram may have taken it): recorded UNKNOWN, not retried, and not resent after a restart', async () => {
     const userId = await userWithResume('Asha');
-    const api = apiProcess(fakeTelegram());
-    await api.service.sendAll(atWake);
-    await db.notification.create({
-      data: {
-        userId,
-        type: NotificationType.SYSTEM,
-        payload: { text: 'fictional' },
-      },
+    const telegram = fakeTelegram({
+      Asha: [new TelegramSendError('server', 'Bad Gateway', 502)],
     });
+
+    const before = apiProcess(telegram);
+    await expect(before.service.sendAll(atWake)).resolves.toEqual({
+      sent: 0,
+      skipped: 0,
+    });
+    await before.stop();
+    expect(await records(userId)).toMatchObject([{ status: 'UNKNOWN' }]);
+
+    const after = apiProcess(telegram);
+    await expect(after.service.sendAll(minutesAfterWake(1))).resolves.toEqual({
+      sent: 0,
+      skipped: 1,
+    });
+    expect(telegram.delivered).toHaveLength(0);
+  });
+
+  it.each([
+    ['no token', { kind: 'daily-brief', day, status: 'SENT' }],
+    [
+      'a recent row whose day is unreadable',
+      { kind: 'daily-brief', status: 'SENT' },
+    ],
+  ])(
+    'a malformed record (%s) holds the brief: nothing sent, no second record, the row unchanged',
+    async (_, payload) => {
+      const userId = await userWithResume('Asha');
+      const row = await db.notification.create({
+        data: { userId, type: NotificationType.DAILY_DIGEST, payload },
+      });
+      const telegram = fakeTelegram();
+
+      await expect(
+        apiProcess(telegram).service.sendAll(atWake),
+      ).resolves.toEqual({ sent: 0, skipped: 1 });
+
+      expect(telegram.delivered).toHaveLength(0);
+      const rows = await db.notification.findMany({ where: { userId } });
+      expect(rows).toHaveLength(1);
+      expect(rows[0].payload).toEqual(payload);
+      expect(rows[0].id).toBe(row.id);
+    },
+  );
+
+  /** One user's notifications: the brief record, and rows that must stay visible. */
+  async function mixedNotifications(userId: string) {
+    const api = apiProcess(fakeTelegram());
+    await api.service.sendAll(atWake); // writes the brief record (SENT)
+    const visible: [NotificationType, Prisma.InputJsonValue][] = [
+      [NotificationType.SYSTEM, { text: 'fictional' }],
+      [NotificationType.DAILY_DIGEST, { text: 'a digest with no kind' }],
+      [NotificationType.DAILY_DIGEST, { kind: 'another-kind' }],
+      [NotificationType.DAILY_DIGEST, ['an', 'array']],
+      [NotificationType.DAILY_DIGEST, 'a string'],
+      [NotificationType.NEW_MATCHES, { kind: 'daily-brief' }],
+    ];
+    for (const [type, payload] of visible) {
+      await db.notification.create({ data: { userId, type, payload } });
+    }
+    return visible.length;
+  }
+
+  it('GET /notifications leaves out only the brief records: other DAILY_DIGEST rows, with or without a kind, stay listed', async () => {
+    const userId = await userWithResume('Asha');
+    const visible = await mixedNotifications(userId);
 
     const listed = await new NotificationsController(db as never).list(
       { id: userId } as never,
       false,
     );
 
-    expect(listed.map((n) => n.type)).toEqual([NotificationType.SYSTEM]);
+    expect(listed).toHaveLength(visible);
+    expect(
+      listed.some(
+        (n) =>
+          (n.payload as { kind?: unknown } | null)?.kind === 'daily-brief' &&
+          n.type === NotificationType.DAILY_DIGEST,
+      ),
+    ).toBe(false);
     expect(await records(userId)).toHaveLength(1);
+  });
+
+  it('the admin count of notifications leaves out the brief records, and counts the rest', async () => {
+    const userId = await userWithResume('Asha');
+    const visible = await mixedNotifications(userId);
+    const since = new Date(Date.now() - 3_600_000);
+
+    expect(await countNotificationsSince(db, since)).toBe(visible);
+    expect(
+      await db.notification.count({ where: { createdAt: { gte: since } } }),
+    ).toBe(visible + 1);
   });
 });

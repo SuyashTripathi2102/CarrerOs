@@ -52,15 +52,29 @@ export function istDay(now: Date): string {
 /**
  * Whether a failed brief may be sent again without risking a duplicate. Only failures where
  * the message certainly did not arrive qualify: nothing was sent yet (the brief could not be
- * composed), the connection never opened (DNS, unreachable: the wake-from-sleep case), Telegram
- * asked us to slow down, or answered 5xx. A timeout or a lost reply ('ambiguous') may have
- * delivered it, and a refused bot or chat ('config', 'rejected') would only fail again.
+ * composed), the connection never opened (DNS, unreachable: the wake-from-sleep case), or
+ * Telegram answered 429 (it refused the request, asking us to slow down). A 5xx ('server') does
+ * not qualify: Telegram may have taken the message before failing to answer. Nor does a timeout
+ * or a lost reply ('ambiguous'). A refused bot or chat ('config', 'rejected') would only fail
+ * again.
  */
 export function briefFailureIsRetryable(
   err: unknown,
   sendAttempted: boolean,
 ): boolean {
   if (!sendAttempted) return true;
+  return (
+    err instanceof TelegramSendError &&
+    (err.failure === 'not-sent' || err.failure === 'rate-limited')
+  );
+}
+
+/**
+ * The CONSIDER digest's retry rule, unchanged by the brief's: it still retries a 5xx. The digest
+ * is not at most once (a retry, or the next day's digest, can resend what a 5xx or a crash
+ * delivered); making it so is a separate change.
+ */
+function digestFailureIsRetryable(err: unknown): boolean {
   return (
     err instanceof TelegramSendError &&
     (err.failure === 'not-sent' ||
@@ -214,9 +228,9 @@ export class DailyBriefService {
         try {
           await this.telegram.send(lines.join('\n'), { buttons });
         } catch (err) {
-          // Same rule as the brief: retry now only what certainly did not arrive. Anything else
+          // Retry now only what the digest's rule allows (digestFailureIsRetryable). Anything else
           // (a timeout may have delivered it) is left unmarked, so tomorrow's digest has it again.
-          const again = briefFailureIsRetryable(err, true);
+          const again = digestFailureIsRetryable(err);
           if (again) retryable++;
           this.logger.error(
             `consider digest failed for ${user.id}${again ? ' (will retry)' : ' (tomorrow)'}: ${err instanceof Error ? err.message : err}`,
@@ -281,6 +295,12 @@ export class DailyBriefService {
               retryable++;
               this.logger.warn(
                 `daily brief for ${user.id}: another attempt holds today's claim (will retry)`,
+              );
+            } else if (got.reason === 'malformed') {
+              // Fail closed: an unreadable record may describe a brief that arrived.
+              this.logger.error(
+                `daily brief for ${user.id}: today's delivery record is malformed (${got.problem}); ` +
+                  'held, not sent and not overwritten',
               );
             } else if (got.reason !== 'already-sent') {
               this.logger.warn(

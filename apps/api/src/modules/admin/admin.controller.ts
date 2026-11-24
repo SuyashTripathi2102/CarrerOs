@@ -4,6 +4,7 @@ import { CrawlStatus, JobStatus, Role } from '@prisma/client';
 import { Queue } from 'bullmq';
 import { PrismaService } from '../../prisma/prisma.service';
 import { Roles } from '../../common/decorators/roles.decorator';
+import { NOT_BRIEF_RECORD } from '../notifications/brief-delivery';
 
 const QUEUES = [
   'refresh-all',
@@ -17,6 +18,19 @@ const QUEUES = [
   'generate-matches',
   'derive-intel',
 ];
+
+/**
+ * Notifications created since `since`. The daily brief's delivery records are bookkeeping, not
+ * notifications, so they are not counted (brief-delivery.ts).
+ */
+export function countNotificationsSince(
+  prisma: Pick<PrismaService, 'notification'>,
+  since: Date,
+): Promise<number> {
+  return prisma.notification.count({
+    where: { createdAt: { gte: since }, AND: [NOT_BRIEF_RECORD] },
+  });
+}
 
 /**
  * Internal health dashboard (ChatGPT-review request, C.5): one endpoint that
@@ -54,7 +68,7 @@ export class AdminController {
       this.prisma.job.count({ where: { status: JobStatus.ACTIVE } }),
       this.prisma.job.count({ where: { firstSeenAt: { gte: dayAgo } } }),
       this.prisma.jobMatch.count(),
-      this.prisma.notification.count({ where: { createdAt: { gte: dayAgo } } }),
+      countNotificationsSince(this.prisma, dayAgo),
       this.prisma.crawlRun.groupBy({
         by: ['status'],
         where: { startedAt: { gte: dayAgo } },

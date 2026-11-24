@@ -1,5 +1,5 @@
 import { Controller, Get, Patch, Param, Query, DefaultValuePipe, ParseBoolPipe } from '@nestjs/common';
-import { NotificationType } from '@prisma/client';
+import { NOT_BRIEF_RECORD } from './brief-delivery';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import type { AuthenticatedUser } from '../../common/types/authenticated-user';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -16,9 +16,9 @@ export class NotificationsController {
     return this.prisma.notification.findMany({
       where: {
         userId: user.id,
-        // DAILY_DIGEST rows are the brief's delivery records (brief-delivery.ts), not messages.
-        type: { not: NotificationType.DAILY_DIGEST },
         ...(unreadOnly ? { readAt: null } : {}),
+        // The daily brief's delivery records are bookkeeping, not messages (brief-delivery.ts).
+        AND: [NOT_BRIEF_RECORD],
       },
       orderBy: { createdAt: 'desc' },
       take: 50,
