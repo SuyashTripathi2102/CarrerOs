@@ -31,6 +31,8 @@ interface JoobleJob {
   link?: string;
   company?: string;
   updated?: string;
+  /** The site Jooble took the listing from, e.g. "boards.greenhouse.io". */
+  source?: string;
 }
 interface JoobleResponse {
   totalCount?: number;
@@ -107,11 +109,42 @@ const validUrl = (u: string | undefined): string | null => {
   }
 };
 
-/** Pure: normalise Jooble results into BoardJobs (dev roles, real company+link). */
+/**
+ * Sites whose listings Jooble passes on but CareerOS must not trust. Matched on the domain and its
+ * subdomains, case-insensitively.
+ *
+ * fiondr.com: on 24 Nov 2026 it supplied 11 of the 26 results for "full stack developer", every one
+ * a templated posting ("<Name>, a <industry> company in <City>, India, is hiring a <Role> (N
+ * openings)...") for a generic, website-less employer (Aspen Software, Elm Systems, Fern Health
+ * Tech...). Ten of them had been scored APPLY.
+ */
+export const UNTRUSTED_SOURCES: readonly string[] = ['fiondr.com'];
+
+/** The bare host of a Jooble `source` value ("https://www.x.com/a" -> "x.com"), or "". */
+export function sourceHost(source: string | undefined): string {
+  return (source ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^[a-z]+:\/\//, '')
+    .replace(/[/?#:].*$/, '')
+    .replace(/^www\./, '');
+}
+
+/** Whether a listing came from an untrusted source (see UNTRUSTED_SOURCES). */
+export function isUntrustedSource(source: string | undefined): boolean {
+  const host = sourceHost(source);
+  return (
+    host !== '' &&
+    UNTRUSTED_SOURCES.some((d) => host === d || host.endsWith(`.${d}`))
+  );
+}
+
+/** Pure: normalise Jooble results into BoardJobs (dev roles, real company+link, trusted source). */
 export function mapJoobleJobs(jobs: JoobleJob[]): BoardJob[] {
   const seen = new Set<string>();
   const out: BoardJob[] = [];
   for (const j of jobs) {
+    if (isUntrustedSource(j.source)) continue;
     const company = j.company?.trim();
     const title = j.title ? clean(j.title) : '';
     const url = validUrl(j.link);
@@ -151,6 +184,8 @@ export async function fetchJoobleJobs(): Promise<BoardJob[]> {
   const all: BoardJob[] = [];
   const seen = new Set<string>();
   const tally = new FetchTally();
+  // Listings per source site, so a new content farm shows up in the log instead of in APPLY.
+  const bySource = new Map<string, number>();
   for (const keywords of QUERIES) {
     for (let page = 1; page <= PAGES; page++) {
       let batch: BoardJob[] = [];
@@ -161,6 +196,10 @@ export async function fetchJoobleJobs(): Promise<BoardJob[]> {
           page: String(page),
         });
         tally.succeeded();
+        for (const raw of resp.jobs ?? []) {
+          const host = sourceHost(raw.source) || '(none)';
+          bySource.set(host, (bySource.get(host) ?? 0) + 1);
+        }
         batch = mapJoobleJobs(resp.jobs ?? []);
       } catch (err) {
         tally.failedWith(err);
@@ -177,8 +216,18 @@ export async function fetchJoobleJobs(): Promise<BoardJob[]> {
     }
   }
   tally.assertReachable('jooble');
+  const untrusted = [...bySource].filter(([host]) => isUntrustedSource(host));
   console.log(
-    `[jooble] fetched ${all.length} India dev jobs across ${QUERIES.length} role queries`,
+    `[jooble] fetched ${all.length} India dev jobs across ${QUERIES.length} role queries; ` +
+      `sources: ${
+        [...bySource]
+          .sort((a, b) => b[1] - a[1])
+          .map(([h, n]) => `${h}=${n}`)
+          .join(', ') || 'none'
+      }` +
+      (untrusted.length
+        ? `; dropped as untrusted: ${untrusted.map(([h, n]) => `${h}=${n}`).join(', ')}`
+        : ''),
   );
   return all;
 }
