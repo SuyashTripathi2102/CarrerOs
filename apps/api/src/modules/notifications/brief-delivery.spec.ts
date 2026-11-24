@@ -123,7 +123,15 @@ describe('parseBriefRecord: every field is checked', () => {
 });
 
 describe('isRealDay: a real calendar day, not just its format', () => {
-  it.each(['2026-11-23', '2028-02-29', '2026-12-31'])('%s is real', (d) => {
+  it.each([
+    '2026-11-23',
+    '2028-02-29',
+    '2026-12-31',
+    '0001-01-01',
+    '0099-12-31',
+    '0004-02-29',
+    '9999-12-31',
+  ])('%s is real', (d) => {
     expect(isRealDay(d)).toBe(true);
   });
 
@@ -135,10 +143,16 @@ describe('isRealDay: a real calendar day, not just its format', () => {
     '2026-13-01',
     '2026-00-10',
     '2026-11-00',
+    '0100-02-29',
     '23-11-2026',
     '',
   ])('%s is not', (d) => {
     expect(isRealDay(d)).toBe(false);
+  });
+
+  it('is not fooled by Date.UTC, which reads year 1 as 1901', () => {
+    expect(new Date(Date.UTC(1, 0, 1)).getUTCFullYear()).toBe(1901);
+    expect(isRealDay('0001-01-01')).toBe(true);
   });
 
   it('is not fooled by Date.parse, which rolls 2026-02-30 over to 2 March', () => {

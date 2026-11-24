@@ -133,12 +133,14 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
  * A real calendar day written YYYY-MM-DD: 2026-02-30 and 2026-99-99 are not. Compared field by
- * field because Date.parse rolls an impossible day over (2026-02-30 reads as 2 March).
+ * field because Date.parse rolls an impossible day over (2026-02-30 reads as 2 March). Built with
+ * setUTCFullYear, not Date.UTC, which reads years 0-99 as 1900-1999.
  */
 export function isRealDay(v: unknown): v is string {
   if (typeof v !== 'string' || !DAY.test(v)) return false;
   const [y, m, d] = v.split('-').map(Number);
-  const t = new Date(Date.UTC(y, m - 1, d));
+  const t = new Date(0);
+  t.setUTCFullYear(y, m - 1, d);
   return (
     t.getUTCFullYear() === y &&
     t.getUTCMonth() === m - 1 &&
