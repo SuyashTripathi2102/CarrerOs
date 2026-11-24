@@ -142,8 +142,12 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
   });
   afterEach(() => jest.restoreAllMocks());
 
-  /** The phone: what each user actually received. `plan` scripts each user's next sends. */
-  function fakeTelegram(plan: Record<string, Array<'ok' | Error>> = {}) {
+  /**
+   * The phone: what each user actually received. `plan` scripts each user's next sends: 'ok', an
+   * error (not delivered), or { acceptedThen } (delivered, and then CareerOS gets that error).
+   */
+  type Step = 'ok' | Error | { acceptedThen: Error };
+  function fakeTelegram(plan: Record<string, Step[]> = {}) {
     const delivered: string[] = [];
     return {
       delivered,
@@ -155,7 +159,9 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
           delivered.push(user);
           return Promise.resolve();
         }
-        return Promise.reject(next);
+        if (next instanceof Error) return Promise.reject(next);
+        delivered.push(user);
+        return Promise.reject(next.acceptedThen);
       },
     };
   }
@@ -194,7 +200,7 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
     return { service, compose };
   }
 
-  function briefService(sendResults: Array<'ok' | Error>) {
+  function briefService(sendResults: Step[]) {
     const telegram = fakeTelegram({ 'user-1': sendResults });
     const store = new MemoryBriefDeliveryStore();
     return { ...apiProcess(store, telegram), sends: telegram.delivered, store };
@@ -243,6 +249,31 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
       });
       expect(sends).toHaveLength(0);
       expect(statusOf(store)).toBe(status);
+    },
+  );
+
+  it.each([
+    ['answered 502', new TelegramSendError('server', 'Bad Gateway', 502)],
+    ['its reply was lost', new TelegramSendError('ambiguous', 'timed out')],
+  ])(
+    'Telegram took the brief, then %s: it arrived exactly once, whatever runs after (retry, later run, restart)',
+    async (_, error) => {
+      const store = new MemoryBriefDeliveryStore();
+      const telegram = fakeTelegram({ 'user-1': [{ acceptedThen: error }] });
+      const first = apiProcess(store, telegram);
+
+      const firstRun = await first.service
+        .sendAll(atWake)
+        .catch((e: unknown) => e);
+      // Whatever the job's outcome, more runs may come: a BullMQ retry, a later run, a restart.
+      await first.service.sendAll(twoMinLater).catch(() => undefined);
+      await apiProcess(store, telegram)
+        .service.sendAll(minutesAfterWake(7))
+        .catch(() => undefined);
+
+      expect(telegram.delivered).toEqual(['user-1']);
+      expect(firstRun).toEqual({ sent: 0, skipped: 0 });
+      expect(statusOf(store)).toBe('UNKNOWN');
     },
   );
 
@@ -458,6 +489,30 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
         'a recent record whose day is unreadable',
         { kind: 'daily-brief', status: 'SENT' },
       ],
+      [
+        'an impossible date (2026-02-30)',
+        {
+          kind: 'daily-brief',
+          day: '2026-02-30',
+          status: 'SENT',
+          token: 't',
+          claimedAt: atWake.toISOString(),
+          updatedAt: atWake.toISOString(),
+          attempts: 1,
+        },
+      ],
+      [
+        'a damaged kind',
+        {
+          kind: 'daily-bref',
+          day,
+          status: 'SENT',
+          token: 't',
+          claimedAt: atWake.toISOString(),
+          updatedAt: atWake.toISOString(),
+          attempts: 1,
+        },
+      ],
     ])(
       '%s: nothing is sent, no second record is made, and the row is left as it was',
       async (_, payload) => {
@@ -476,6 +531,16 @@ describe('daily brief: a brief that certainly did not arrive is retried, and nev
         expect(JSON.stringify(store.rows)).toBe(before);
       },
     );
+
+    it("an ordinary DAILY_DIGEST message for today is not a record and does not hold today's brief", async () => {
+      const store = new MemoryBriefDeliveryStore();
+      stored(store, { text: 'a digest message', day });
+      const telegram = fakeTelegram();
+      await expect(
+        apiProcess(store, telegram).service.sendAll(atWake),
+      ).resolves.toEqual({ sent: 1, skipped: 0 });
+      expect(telegram.delivered).toEqual(['user-1']);
+    });
 
     it("a malformed record of another day does not hold today's brief", async () => {
       const store = new MemoryBriefDeliveryStore();

@@ -29,8 +29,12 @@ describeDb('the brief delivery record (real Postgres)', () => {
   const clients: PrismaClient[] = [];
   let db: PrismaClient;
 
-  /** The phone: who received a brief. `plan` scripts each user's next sends. */
-  function fakeTelegram(plan: Record<string, Array<'ok' | Error>> = {}) {
+  /**
+   * The phone: who received a brief. `plan` scripts each user's next sends: 'ok', an error (not
+   * delivered), or { acceptedThen } (delivered, and then CareerOS gets that error).
+   */
+  type Step = 'ok' | Error | { acceptedThen: Error };
+  function fakeTelegram(plan: Record<string, Step[]> = {}) {
     const delivered: string[] = [];
     return {
       delivered,
@@ -42,7 +46,9 @@ describeDb('the brief delivery record (real Postgres)', () => {
           delivered.push(user);
           return Promise.resolve();
         }
-        return Promise.reject(next);
+        if (next instanceof Error) return Promise.reject(next);
+        delivered.push(user);
+        return Promise.reject(next.acceptedThen);
       },
     };
   }
@@ -238,26 +244,27 @@ describeDb('the brief delivery record (real Postgres)', () => {
     expect(await records(userId)).toHaveLength(2);
   });
 
-  it('a 5xx after sending (Telegram may have taken it): recorded UNKNOWN, not retried, and not resent after a restart', async () => {
+  it('Telegram took the brief and then answered 502: recorded UNKNOWN, not retried, and after a restart it has still arrived exactly once', async () => {
     const userId = await userWithResume('Asha');
     const telegram = fakeTelegram({
-      Asha: [new TelegramSendError('server', 'Bad Gateway', 502)],
+      Asha: [
+        { acceptedThen: new TelegramSendError('server', 'Bad Gateway', 502) },
+      ],
     });
 
     const before = apiProcess(telegram);
-    await expect(before.service.sendAll(atWake)).resolves.toEqual({
-      sent: 0,
-      skipped: 0,
-    });
+    const firstRun = await before.service
+      .sendAll(atWake)
+      .catch((e: unknown) => e);
     await before.stop();
-    expect(await records(userId)).toMatchObject([{ status: 'UNKNOWN' }]);
 
     const after = apiProcess(telegram);
-    await expect(after.service.sendAll(minutesAfterWake(1))).resolves.toEqual({
-      sent: 0,
-      skipped: 1,
-    });
-    expect(telegram.delivered).toHaveLength(0);
+    await after.service.sendAll(minutesAfterWake(1)).catch(() => undefined);
+    await after.service.sendAll(minutesAfterWake(7)).catch(() => undefined);
+
+    expect(telegram.delivered).toEqual(['Asha']);
+    expect(firstRun).toEqual({ sent: 0, skipped: 0 });
+    expect(await records(userId)).toMatchObject([{ status: 'UNKNOWN' }]);
   });
 
   it.each([
@@ -265,6 +272,30 @@ describeDb('the brief delivery record (real Postgres)', () => {
     [
       'a recent row whose day is unreadable',
       { kind: 'daily-brief', status: 'SENT' },
+    ],
+    [
+      'an impossible date, 2026-02-30',
+      {
+        kind: 'daily-brief',
+        day: '2026-02-30',
+        status: 'SENT',
+        token: 't',
+        claimedAt: atWake.toISOString(),
+        updatedAt: atWake.toISOString(),
+        attempts: 1,
+      },
+    ],
+    [
+      'a damaged kind',
+      {
+        kind: 'daily-bref',
+        day,
+        status: 'SENT',
+        token: 't',
+        claimedAt: atWake.toISOString(),
+        updatedAt: atWake.toISOString(),
+        attempts: 1,
+      },
     ],
   ])(
     'a malformed record (%s) holds the brief: nothing sent, no second record, the row unchanged',
@@ -286,6 +317,26 @@ describeDb('the brief delivery record (real Postgres)', () => {
       expect(rows[0].id).toBe(row.id);
     },
   );
+
+  it('ordinary DAILY_DIGEST messages (no kind, another kind, an array, a string) do not hold the brief', async () => {
+    const userId = await userWithResume('Asha');
+    for (const payload of [
+      { text: 'a digest message', day },
+      { kind: 'another-kind', day },
+      ['an', 'array'],
+      'a string',
+    ] as Prisma.InputJsonValue[]) {
+      await db.notification.create({
+        data: { userId, type: NotificationType.DAILY_DIGEST, payload },
+      });
+    }
+    const telegram = fakeTelegram();
+
+    await expect(apiProcess(telegram).service.sendAll(atWake)).resolves.toEqual(
+      { sent: 1, skipped: 0 },
+    );
+    expect(telegram.delivered).toEqual(['Asha']);
+  });
 
   /** One user's notifications: the brief record, and rows that must stay visible. */
   async function mixedNotifications(userId: string) {

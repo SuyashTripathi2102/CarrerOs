@@ -1,5 +1,6 @@
 import {
   claimDecision,
+  isRealDay,
   MemoryBriefDeliveryStore,
   parseBriefRecord,
   PENDING_STALE_MS,
@@ -107,6 +108,9 @@ describe('parseBriefRecord: every field is checked', () => {
     ['not an object', null],
     ['kind', { ...good, kind: 'other' }],
     ['day', { ...good, day: '23 Nov' }],
+    ['day', { ...good, day: '2026-99-99' }],
+    ['day', { ...good, day: '2026-02-30' }],
+    ['day', { ...good, day: '2026-02-29' }],
     ['status', { ...good, status: 'DELIVERED' }],
     ['token', { ...good, token: '' }],
     ['claimedAt', { ...good, claimedAt: 'yesterday-ish' }],
@@ -115,6 +119,33 @@ describe('parseBriefRecord: every field is checked', () => {
     ['attempts', { ...good, attempts: 1.5 }],
   ])('refuses a bad %s', (problem, payload) => {
     expect(parseBriefRecord(payload)).toEqual({ ok: false, problem });
+  });
+});
+
+describe('isRealDay: a real calendar day, not just its format', () => {
+  it.each(['2026-11-23', '2028-02-29', '2026-12-31'])('%s is real', (d) => {
+    expect(isRealDay(d)).toBe(true);
+  });
+
+  it.each([
+    '2026-99-99',
+    '2026-02-30',
+    '2026-02-29',
+    '2026-04-31',
+    '2026-13-01',
+    '2026-00-10',
+    '2026-11-00',
+    '23-11-2026',
+    '',
+  ])('%s is not', (d) => {
+    expect(isRealDay(d)).toBe(false);
+  });
+
+  it('is not fooled by Date.parse, which rolls 2026-02-30 over to 2 March', () => {
+    expect(new Date(Date.parse('2026-02-30')).toISOString().slice(0, 10)).toBe(
+      '2026-03-02',
+    );
+    expect(isRealDay('2026-02-30')).toBe(false);
   });
 });
 
@@ -180,6 +211,85 @@ describe('resolveDayRecord: fails closed', () => {
       kind: 'none',
     });
   });
+
+  it.each(['2026-02-30', '2026-99-99'])(
+    'a recent row dated %s (not a real day) holds the day, like an unreadable one; an old one does not',
+    (impossible) => {
+      const payload = { ...full(day), day: impossible };
+      expect(resolveDayRecord([row('a', payload)], day, wallNow)).toEqual({
+        kind: 'malformed',
+        problem: 'record a: day unreadable',
+      });
+      const old = new Date(wallNow.getTime() - UNREADABLE_DAY_WINDOW_MS - 1);
+      expect(resolveDayRecord([row('a', payload, old)], day, wallNow)).toEqual({
+        kind: 'none',
+      });
+    },
+  );
+
+  describe('a record whose kind was damaged', () => {
+    const damaged = (patch: Record<string, unknown>) => ({
+      ...full(day),
+      ...patch,
+    });
+
+    it.each([
+      ['a wrong kind', damaged({ kind: 'daily-bref' })],
+      ['no kind', damaged({ kind: undefined })],
+      ['a null kind', damaged({ kind: null })],
+    ])(
+      '%s, for the day: still a record, and it holds the day',
+      (_, payload) => {
+        expect(resolveDayRecord([row('a', payload)], day, wallNow)).toEqual({
+          kind: 'malformed',
+          problem: 'record a: kind',
+        });
+      },
+    );
+
+    it('a recent one with no real day holds the day; an old one does not', () => {
+      const payload = damaged({ kind: 'x', day: undefined });
+      expect(resolveDayRecord([row('a', payload)], day, wallNow)).toEqual({
+        kind: 'malformed',
+        problem: 'record a: kind',
+      });
+      const old = new Date(wallNow.getTime() - UNREADABLE_DAY_WINDOW_MS - 1);
+      expect(resolveDayRecord([row('a', payload, old)], day, wallNow)).toEqual({
+        kind: 'none',
+      });
+    });
+
+    it('one of another real day is ignored', () => {
+      expect(
+        resolveDayRecord(
+          [row('a', damaged({ kind: 'x', day: '2026-11-22' }))],
+          day,
+          wallNow,
+        ),
+      ).toEqual({ kind: 'none' });
+    });
+  });
+
+  it.each([
+    ['no kind', { text: 'a digest', day }],
+    ['another kind', { kind: 'another-kind', day, status: 'SENT' }],
+    ['an array', ['a', 'b']],
+    ['a string', 'a digest'],
+  ])(
+    'an ordinary DAILY_DIGEST message (%s) is not a record and holds nothing',
+    (_, payload) => {
+      expect(resolveDayRecord([row('m', payload)], day, wallNow)).toEqual({
+        kind: 'none',
+      });
+      expect(
+        resolveDayRecord(
+          [row('m', payload), row('a', full(day))],
+          day,
+          wallNow,
+        ),
+      ).toMatchObject({ kind: 'one', id: 'a' });
+    },
+  );
 
   it('a malformed row of another readable day is ignored', () => {
     expect(

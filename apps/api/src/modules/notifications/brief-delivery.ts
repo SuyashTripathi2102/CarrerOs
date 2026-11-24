@@ -35,6 +35,13 @@ import { randomUUID } from 'crypto';
  *
  * A record that cannot be read (see resolveDayRecord) holds that day's brief:
  * it is never treated as "no record", never overwritten, and nothing is sent.
+ * That covers a damaged payload on a row that still exists, with type
+ * DAILY_DIGEST, for that day or made within the last 48 hours, as long as it
+ * keeps either kind 'daily-brief' or the record's own fields (token,
+ * claimedAt, attempts). It cannot cover a row that was deleted, whose type
+ * was changed, or whose payload no longer looks like a record at all (say,
+ * replaced by a string): nothing then shows a brief went out, so one may be
+ * sent again.
  */
 export type BriefDeliveryStatus =
   'PENDING' | 'SENDING' | 'SENT' | 'RETRY' | 'UNKNOWN' | 'FAILED';
@@ -124,6 +131,29 @@ const STATUSES: readonly BriefDeliveryStatus[] = [
 ];
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
+/**
+ * A real calendar day written YYYY-MM-DD: 2026-02-30 and 2026-99-99 are not. Compared field by
+ * field because Date.parse rolls an impossible day over (2026-02-30 reads as 2 March).
+ */
+export function isRealDay(v: unknown): v is string {
+  if (typeof v !== 'string' || !DAY.test(v)) return false;
+  const [y, m, d] = v.split('-').map(Number);
+  const t = new Date(Date.UTC(y, m - 1, d));
+  return (
+    t.getUTCFullYear() === y &&
+    t.getUTCMonth() === m - 1 &&
+    t.getUTCDate() === d
+  );
+}
+
+/**
+ * The record's own bookkeeping fields. No notification message carries all three, so a row that
+ * has them is a brief record even if its `kind` was damaged.
+ */
+const RECORD_FIELDS = ['token', 'claimedAt', 'attempts'] as const;
+const hasRecordFields = (p: Record<string, unknown>) =>
+  RECORD_FIELDS.every((k) => k in p);
+
 const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 const isTime = (v: unknown) =>
@@ -136,8 +166,7 @@ export function parseBriefRecord(
   if (!isObject(payload)) return { ok: false, problem: 'not an object' };
   const p = payload;
   if (p.kind !== BRIEF_KIND) return { ok: false, problem: 'kind' };
-  if (typeof p.day !== 'string' || !DAY.test(p.day))
-    return { ok: false, problem: 'day' };
+  if (!isRealDay(p.day)) return { ok: false, problem: 'day' };
   if (!STATUSES.includes(p.status as BriefDeliveryStatus))
     return { ok: false, problem: 'status' };
   if (typeof p.token !== 'string' || p.token.length === 0)
@@ -164,13 +193,16 @@ export type DayRecord =
   | { kind: 'malformed'; problem: string };
 
 /**
- * The record of `day` among a user's brief rows (kind 'daily-brief'), failing closed:
+ * The record of `day` among a user's DAILY_DIGEST rows, failing closed:
  * - a row for `day` that does not read as a full record holds the brief (never "no record",
  *   which would let a second claim, and a resend, through);
- * - so does a row created within UNREADABLE_DAY_WINDOW_MS whose day cannot be read: it may be
- *   today's (today's record is always created today);
+ * - so does a recent row (created within UNREADABLE_DAY_WINDOW_MS) whose day is not a real
+ *   calendar day: it may be today's (today's record is always created today);
+ * - so does a row with the record's own fields (RECORD_FIELDS) whose kind is not 'daily-brief',
+ *   for `day` or recent with no real day: a record whose kind was damaged;
  * - so do two rows for one day, which the lock should make impossible.
- * Rows of another readable day are ignored, even if otherwise malformed.
+ * Ignored: rows of another real day, even if otherwise malformed, and ordinary messages (a
+ * DAILY_DIGEST row without kind 'daily-brief' and without the record's fields).
  */
 export function resolveDayRecord(
   rows: StoredRow[],
@@ -180,20 +212,26 @@ export function resolveDayRecord(
   const found: { id: string; record: BriefRecord }[] = [];
   for (const row of rows) {
     const p = row.payload;
-    if (!isObject(p) || p.kind !== BRIEF_KIND) continue;
-    const rowDay = typeof p.day === 'string' && DAY.test(p.day) ? p.day : null;
+    if (!isObject(p)) continue;
+    const isBrief = p.kind === BRIEF_KIND;
+    if (!isBrief && !hasRecordFields(p)) continue;
+    const recent =
+      wallNow.getTime() - row.createdAt.getTime() <= UNREADABLE_DAY_WINDOW_MS;
+    const rowDay = isRealDay(p.day) ? p.day : null;
+    if (rowDay !== null && rowDay !== day) continue;
+    if (!isBrief) {
+      if (rowDay === day || recent)
+        return { kind: 'malformed', problem: `record ${row.id}: kind` };
+      continue;
+    }
     if (rowDay === null) {
-      if (
-        wallNow.getTime() - row.createdAt.getTime() <=
-        UNREADABLE_DAY_WINDOW_MS
-      )
+      if (recent)
         return {
           kind: 'malformed',
           problem: `record ${row.id}: day unreadable`,
         };
       continue;
     }
-    if (rowDay !== day) continue;
     const read = parseBriefRecord(p);
     if (!read.ok)
       return {
@@ -258,12 +296,12 @@ export class PrismaBriefDeliveryStore implements BriefDeliveryStore {
       const key = `careeros-brief:${userId}:${day}`;
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`;
       const wallNow = new Date();
-      // This day's rows, and any recent row whose day may be unreadable (resolveDayRecord).
+      // DAILY_DIGEST rows for this day or made recently, whatever their kind, so that a record
+      // with a damaged day or kind is still seen (resolveDayRecord decides).
       const rows = await tx.notification.findMany({
         where: {
           userId,
           type: NotificationType.DAILY_DIGEST,
-          payload: { path: ['kind'], equals: BRIEF_KIND },
           OR: [
             { payload: { path: ['day'], equals: day } },
             {
