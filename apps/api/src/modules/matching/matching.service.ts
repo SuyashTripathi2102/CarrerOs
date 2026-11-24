@@ -10,9 +10,9 @@ import { OpportunityService } from '../opportunity/opportunity.service';
 import type { ParsedResume } from '../resumes/resume-intelligence.service';
 import { CLASSIFIER_VERSION, JobClassifierService } from './job-classifier.service';
 import { PIPELINE_DECISION_VERSION } from './pipeline-version';
+import { bindingDecisionExists } from './binding-decision.sql';
 import {
   DEFAULT_ROLE_PROFILE,
-  MIN_DESCRIPTION_CHARS,
   eligibility,
   offPathDiscipline,
   specializationBreakdown,
@@ -255,6 +255,9 @@ export class MatchingService {
       }
 
       const countries = await this.preferredCountries(user.id);
+      const resumeVersionId = (resume as { resumeVersionId: string })
+        .resumeVersionId;
+      const profileUpdatedAt = await this.profileUpdatedAt(resumeVersionId);
       const candidates = await this.prisma.$queryRaw<
         { id: string; title: string; description: string; similarity: number }[]
       >`
@@ -266,6 +269,12 @@ export class MatchingService {
         WHERE j.id = ANY(${jobIds})
           AND 1 - (je.vector <=> re.vector) > ${MIN_SIMILARITY}
           AND ${countrySql(countries)}
+          -- Never re-judge a job that already has a binding decision (B18).
+          AND NOT ${bindingDecisionExists({
+            userId: user.id,
+            resumeVersionId,
+            profileUpdatedAt,
+          })}
         ORDER BY je.vector <=> re.vector
         LIMIT 10
       `;
@@ -319,6 +328,15 @@ export class MatchingService {
       if (await this.notifications.maybeNotifyMatch(m.id)) notified++;
     }
     return { rescored: matches.length, notified };
+  }
+
+  /** When the version's confirmed profile last changed; epoch before any edit (every decision current). */
+  private async profileUpdatedAt(resumeVersionId: string): Promise<Date> {
+    const version = await this.prisma.resumeVersion.findUnique({
+      where: { id: resumeVersionId },
+      select: { profileUpdatedAt: true },
+    });
+    return version?.profileUpdatedAt ?? new Date(0);
   }
 
   /**
@@ -393,12 +411,9 @@ export class MatchingService {
 
     // A resume version is not a profile. Correcting the skills on version 2
     // must re-score version 2's matches.
-    const version = await this.prisma.resumeVersion.findUnique({
-      where: { id: resume.resumeVersionId },
-      select: { profileUpdatedAt: true },
-    });
-    // Epoch: before any profile edit, every decided match counts as current.
-    const profileUpdatedAt = version?.profileUpdatedAt ?? new Date(0);
+    const profileUpdatedAt = await this.profileUpdatedAt(
+      resume.resumeVersionId,
+    );
 
     // Actionable-first: only jobs a human could still act on (<= RECONCILE_MAX_AGE
     // days). 51% of the India pool is 90d+ zombie listings — ranking purely by
@@ -421,44 +436,12 @@ export class MatchingService {
       WHERE ${countrySql(countries)}
         AND now()::date - COALESCE(j."postedAt", j."firstSeenAt")::date <= ${RECONCILE_MAX_AGE_DAYS}
         AND 1 - (je.vector <=> re.vector) >= ${MIN_SIMILARITY}
-        AND NOT EXISTS (
-          SELECT 1 FROM job_matches m
-          WHERE m."jobId" = j.id AND m."userId" = ${userId}
-            AND m."resumeVersionId" = ${resume.resumeVersionId}
-            AND m."decidedAt" IS NOT NULL
-            AND m."decidedAt" >= ${profileUpdatedAt}
-            -- A decision is only binding while the pipeline that made it is
-            -- current. Bump PIPELINE_DECISION_VERSION and every decision
-            -- re-opens; scored matches (decisionVersion NULL) are unaffected.
-            -- BOTH writers must stamp this same constant — see
-            -- pipeline-version.ts for what happened when they did not.
-            AND (m."decisionVersion" IS NULL OR m."decisionVersion" >= ${PIPELINE_DECISION_VERSION})
-            -- EVIDENCE INVALIDATION (2026-09-09).
-            --
-            -- Until this clause, a decision was re-opened by a new profile or a
-            -- new pipeline version and by nothing else — the JOB's own content
-            -- was not part of the predicate at all. So when a body arrived late,
-            -- ingest correctly rebuilt the embedding (batchUpsert/
-            -- repairDescriptions clear it on a changed body) and the job
-            -- re-entered retrieval carrying a good vector, only to be filtered
-            -- out here by a verdict made when there was nothing to read.
-            --
-            -- Measured: 26 rows held at INSUFFICIENT_EVIDENCE whose descriptions
-            -- had since grown to 1,496-3,851 characters. All 26 had an embedding
-            -- rebuilt AFTER the decision. One fact, two consumers, one updated.
-            --
-            -- INSUFFICIENT_EVIDENCE is itself the record that the body was below
-            -- MIN_DESCRIPTION_CHARS at decision time, so no extra column is
-            -- needed to know the evidence changed: if it now clears the
-            -- threshold, the decision was made on evidence that no longer
-            -- exists. Scoped to that one code deliberately — a decision reached
-            -- by READING a posting stays binding, and re-opening on any string
-            -- edit would re-judge the corpus on cosmetic churn.
-            AND NOT (
-              m."verdictCode" = 'INSUFFICIENT_EVIDENCE'
-              AND length(COALESCE(j.description, '')) >= ${MIN_DESCRIPTION_CHARS}
-            )
-        )
+        -- The binding-decision rule lives in binding-decision.sql.ts, shared with matchNewJobs.
+        AND NOT ${bindingDecisionExists({
+          userId,
+          resumeVersionId: resume.resumeVersionId,
+          profileUpdatedAt,
+        })}
       -- FRESHNESS TIERS BEFORE SIMILARITY (2026-08-15). Ordering purely by
       -- similarity meant a 40-day-old listing at 0.85 was evaluated ahead of a
       -- job posted 30 minutes ago at 0.80. Once evaluation runs as a scheduled

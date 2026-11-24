@@ -131,11 +131,21 @@ describe('the mirror above must not drift from the SQL', () => {
    * from `browseByFit` this way and reported 3 surfaceable jobs against
    * production's 50 for five days.
    */
-  const sql = readFileSync(join(__dirname, 'matching.service.ts'), 'utf8');
+  // The predicate lives in binding-decision.sql.ts, shared by both scorers (B18).
+  const sql = readFileSync(join(__dirname, 'binding-decision.sql.ts'), 'utf8');
+  const service = readFileSync(join(__dirname, 'matching.service.ts'), 'utf8');
+
+  it('both scorers exclude jobs with a binding decision through the one shared predicate', () => {
+    // reconcileForUser and matchNewJobs; no third, hand-copied clause.
+    expect(service.match(/AND NOT \$\{bindingDecisionExists\(/g)).toHaveLength(
+      2,
+    );
+    expect(service).not.toMatch(/NOT EXISTS \(\s*SELECT 1 FROM job_matches m/);
+  });
 
   it('the candidate query really contains the evidence-invalidation clause', () => {
-    const notExists = sql.slice(sql.indexOf('AND NOT EXISTS ('));
-    const clause = notExists.slice(0, notExists.indexOf('ORDER BY'));
+    const notExists = sql.slice(sql.indexOf('EXISTS ('));
+    const clause = notExists.slice(0, notExists.indexOf(')`;'));
     expect(clause).toMatch(/m\."verdictCode"\s*=\s*'INSUFFICIENT_EVIDENCE'/);
     expect(clause).toMatch(/length\(COALESCE\(j\.description, ''\)\)\s*>=\s*\$\{MIN_DESCRIPTION_CHARS\}/);
     expect(clause).toMatch(/AND NOT \(/);
@@ -143,8 +153,8 @@ describe('the mirror above must not drift from the SQL', () => {
 
   it('uses the shared threshold constant rather than a literal 200', () => {
     // A hard-coded 200 here would be a third copy of the same business fact.
-    const notExists = sql.slice(sql.indexOf('AND NOT EXISTS ('));
-    const clause = notExists.slice(0, notExists.indexOf('ORDER BY'));
+    const notExists = sql.slice(sql.indexOf('EXISTS ('));
+    const clause = notExists.slice(0, notExists.indexOf(')`;'));
     expect(clause).not.toMatch(/>=\s*200\b/);
   });
 });
