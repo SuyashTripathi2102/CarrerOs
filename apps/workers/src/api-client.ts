@@ -128,6 +128,22 @@ export class ApiClient {
     });
   }
 
+  /** A company crawl that failed in the worker, recorded as a FAILED crawl run. */
+  recordCompanyFailure(
+    companyId: string,
+    source: string,
+    reason: string,
+  ): Promise<{ crawlRunId: string }> {
+    return this.request(
+      'POST',
+      `/internal/companies/${companyId}/crawl-failed`,
+      {
+        source,
+        reason: reason.slice(0, 300),
+      },
+    );
+  }
+
   /** `reason` must hold codes and counts only, never a request URL (keys live in some). */
   recordBoardFailure(
     source: BoardSource,

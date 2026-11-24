@@ -109,7 +109,29 @@ export async function crawlBoard(
     throw new Error(reason);
   }
 
-  const result = await api.ingestBoardJobs(board, entries);
+  let result: SyncResult;
+  try {
+    result = await api.ingestBoardJobs(board, entries);
+  } catch (err) {
+    // The fetch worked but saving it failed (the API refused or was down). Handled like a fetch
+    // failure: retried, and recorded FAILED when the job ends. It used to vanish with no log and
+    // no crawl run (24 Nov 2026: four overdue board runs at startup).
+    const reason = `${board}: fetched ${entries.length} jobs but could not save them (${describeFetchError(err).code})`;
+    const endsJob = attempt.made + 1 >= attempt.max;
+    let outcome = 'retrying with backoff; recorded only if the job ends failed';
+    if (endsJob) {
+      try {
+        await api.recordBoardFailure(board, reason);
+        outcome = 'recorded FAILED; not retried';
+      } catch (recordErr) {
+        outcome = `the FAILED run could NOT be saved (${describeFetchError(recordErr).code}); not retried`;
+      }
+    }
+    console.log(
+      `[crawl-board] ${board}: FAILED (attempt ${attempt.made + 1}/${attempt.max}) — ${reason} — ${outcome}`,
+    );
+    throw new Error(reason);
+  }
   console.log(
     `[crawl-board] ${board}: found=${result.found} new=${result.created} (companies auto-discovered via flywheel)`,
   );
