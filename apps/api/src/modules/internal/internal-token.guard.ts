@@ -1,6 +1,6 @@
 import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { timingSafeEqual } from 'crypto';
+import { isValidInternalToken } from './internal-token';
 
 /**
  * Guards service-to-service endpoints (workers/scraper → API).
@@ -14,10 +14,7 @@ export class InternalTokenGuard implements CanActivate {
     const expected = this.config.getOrThrow<string>('INTERNAL_API_TOKEN');
     const provided = context.switchToHttp().getRequest().headers['x-internal-token'];
 
-    if (typeof provided !== 'string' || provided.length !== expected.length) {
-      throw new UnauthorizedException('Invalid internal token');
-    }
-    if (!timingSafeEqual(Buffer.from(provided), Buffer.from(expected))) {
+    if (!isValidInternalToken(provided, expected)) {
       throw new UnauthorizedException('Invalid internal token');
     }
     return true;
