@@ -4,6 +4,41 @@ import { QueueNames } from '../queues/names';
 import { createRedisConnection } from '../queues/connection';
 
 export const BRIEF_TIMEZONE = 'Asia/Kolkata';
+/** The scheduled brief's hour, and the latest hour a missed brief is still sent (IST). */
+export const BRIEF_HOUR_IST = 8;
+export const BRIEF_CATCH_UP_UNTIL_HOUR_IST = 21;
+
+/** The IST calendar day (YYYY-MM-DD) and hour of `now` (IST is UTC+05:30, no daylight saving). */
+export function istClock(now: Date): { day: string; hour: number } {
+  const ist = new Date(now.getTime() + 5.5 * 3_600_000);
+  return { day: ist.toISOString().slice(0, 10), hour: ist.getUTCHours() };
+}
+
+/**
+ * Queues today's brief once if the workers start after its time. BullMQ's upsertJobScheduler moves
+ * the next run past a time that went by while the workers were down, so a brief missed during
+ * downtime was never sent (24 Nov 2026: the services were off at 08:00 and the brief moved to the
+ * next day). Between 08:00 and 21:00 IST a start queues one catch-up brief; the job id is per IST
+ * day, so starts close together queue it once.
+ *
+ * Safe to repeat: the API keeps a per-user, per-IST-day delivery record and skips anyone whose brief
+ * already went out today, so a restart after a delivered 08:00 brief sends nothing. The 14:00 digest
+ * gets no catch-up: it is not yet at most once.
+ */
+export async function queueMissedBrief(
+  queue: { add(name: string, data: object, opts: object): Promise<unknown> },
+  now: Date,
+  opts: object,
+): Promise<boolean> {
+  const { day, hour } = istClock(now);
+  if (hour < BRIEF_HOUR_IST || hour >= BRIEF_CATCH_UP_UNTIL_HOUR_IST)
+    return false;
+  await queue.add('scheduled', {}, { ...opts, jobId: `brief-catch-up-${day}` });
+  console.log(
+    `[scheduler] daily-brief: started after today's ${BRIEF_HOUR_IST}:00 IST brief time; one catch-up brief queued (${day}); anyone already served today is skipped`,
+  );
+  return true;
+}
 
 /** 8:00 AM IST morning brief + 2:00 PM CONSIDER digest — the workers only pull
  *  the trigger; the API composes and sends (it owns the DB + Telegram). The
@@ -43,7 +78,9 @@ export function startDailyBriefWorker(api: ApiClient): Worker {
   );
 }
 
-export async function ensureDailyBriefSchedule(): Promise<void> {
+export async function ensureDailyBriefSchedule(
+  now: Date = new Date(),
+): Promise<void> {
   const queue = new Queue(QueueNames.DAILY_BRIEF, {
     connection: createRedisConnection(),
   });
@@ -69,6 +106,7 @@ export async function ensureDailyBriefSchedule(): Promise<void> {
     { pattern: '0 14 * * *', tz: BRIEF_TIMEZONE },
     { name: 'consider-digest', opts },
   );
+  await queueMissedBrief(queue, now, opts);
   await queue.close();
   console.log('[scheduler] daily-brief: 08:00 IST; consider-digest: 14:00 IST');
 }
