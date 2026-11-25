@@ -288,14 +288,29 @@ describeDb(
     it('after a profile edit, decisions stop being binding and matchNewJobs scores again (as the belt does)', async () => {
       const svc = service();
       await svc.reconcileForUser(userId, 100);
+      // A profile save, as the app performs it: the revision is raised with it (the database
+      // refuses a profile change without that, since the write-time guard).
       await db.resumeVersion.updateMany({
-        data: { profileUpdatedAt: new Date(Date.now() + 1000) },
+        data: {
+          profileUpdatedAt: new Date(),
+          profileRevision: { increment: 1 },
+        },
       });
 
       const callsBefore = llmCalls.length;
       const inc = await svc.matchNewJobs(jobIds);
       expect(inc.matched).toBe(N);
       expect(llmCalls.length).toBeGreaterThan(callsBefore);
+      // Every row now carries fresh scores AND a fresh decision from the new revision (2), not the
+      // revision-1 values the first tick left.
+      const rows = await db.jobMatch.findMany({
+        where: { userId },
+        select: { scoredOnRevision: true, decidedOnRevision: true },
+      });
+      expect(rows).toHaveLength(N);
+      expect(rows).toEqual(
+        Array(N).fill({ scoredOnRevision: 2, decidedOnRevision: 2 }),
+      );
     }, 60_000);
   },
 );

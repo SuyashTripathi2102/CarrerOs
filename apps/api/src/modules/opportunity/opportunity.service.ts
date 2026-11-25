@@ -11,6 +11,12 @@ import {
   type JobClassification,
 } from '../matching/role-classification';
 import { PIPELINE_DECISION_VERSION } from '../matching/pipeline-version';
+import { rowIsNotBinding } from '../matching/binding-decision.sql';
+import {
+  lockRevision,
+  WRITE_TX_TIMEOUT_MS,
+  type DiscardReason,
+} from '../matching/match-writes';
 import { companyTier, isEvergreen } from './company-tier';
 import { SourceTrustService } from '../source-trust/source-trust.service';
 
@@ -129,16 +135,106 @@ const WEIGHTS = {
   skillGap: 5,
 } as const;
 
+/**
+ * How a decision write is checked (write-time guard, design revision 6):
+ *   evaluate  normal evaluation. Refused when the row already holds a binding decision: the first
+ *             decision committed wins, and a later one is discarded.
+ *   redecide  explicit re-decision (rescore: the Re-evaluate button, the post-deploy sweep). May
+ *             replace a binding decision, under the same locks.
+ * Both require the stored scores to come from the current profile revision, and the revision to
+ * still be the one the caller started on.
+ */
+export type DecisionMode = 'evaluate' | 'redecide';
+
+export type DecisionOutcome =
+  | { written: true; result: OpportunityResult }
+  | {
+      written: false;
+      reason: DiscardReason | 'NOT_FOUND' | 'JOB_INACTIVE';
+      current: number | null;
+      error?: string;
+    };
+
 @Injectable()
 export class OpportunityService {
+  /**
+   * Test seam only (never set in production): awaited inside the decision transaction after both
+   * locks are held and before the write, so a test can order a profile save against a decision.
+   */
+  beforeDecisionWrite?: (matchId: string) => Promise<void>;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly sourceTrust: SourceTrustService,
   ) {}
 
-  /** Compute + persist the opportunity score for one JobMatch. */
-  async scoreMatch(matchId: string): Promise<OpportunityResult | null> {
-    const match = await this.prisma.jobMatch.findUnique({
+  /**
+   * Compute and persist the decision for one JobMatch, in one short transaction:
+   *   1. lock the resume version FOR SHARE and require `profileRevision` (STALE_PROFILE otherwise);
+   *   2. lock the match row FOR UPDATE; in evaluate mode refuse a binding row (ALREADY_DECIDED);
+   *      in either mode refuse scores from another revision (SCORES_STALE);
+   *   3. compute from the locked row, reading the profile of the match's OWN resume version;
+   *   4. write the verdict with decidedOnRevision = the locked revision.
+   * Nothing is written on any refusal, and no alert may follow one: callers alert only on written.
+   */
+  async decideMatch(
+    matchId: string,
+    opts: { mode: DecisionMode; profileRevision: number },
+  ): Promise<DecisionOutcome> {
+    const head = await this.prisma.jobMatch.findUnique({
+      where: { id: matchId },
+      select: { resumeVersionId: true },
+    });
+    if (!head) return { written: false, reason: 'NOT_FOUND', current: null };
+
+    try {
+      return await this.prisma.$transaction(
+        async (tx): Promise<DecisionOutcome> => {
+          const cur = await lockRevision(tx, head.resumeVersionId);
+          if (cur === null)
+            return { written: false, reason: 'NOT_FOUND', current: null };
+          if (cur !== opts.profileRevision)
+            return { written: false, reason: 'STALE_PROFILE', current: cur };
+
+          const [row] = await tx.$queryRaw<
+            { scored: number | null; notBinding: boolean }[]
+          >`
+            SELECT m."scoredOnRevision" AS scored, ${rowIsNotBinding(cur)} AS "notBinding"
+            FROM job_matches m WHERE m.id = ${matchId}
+            FOR UPDATE OF m`;
+          if (!row)
+            return { written: false, reason: 'NOT_FOUND', current: cur };
+          if (opts.mode === 'evaluate' && !row.notBinding)
+            return { written: false, reason: 'ALREADY_DECIDED', current: cur };
+          if (row.scored !== cur)
+            return { written: false, reason: 'SCORES_STALE', current: cur };
+
+          if (this.beforeDecisionWrite) await this.beforeDecisionWrite(matchId);
+
+          const result = await this.computeAndWrite(tx, matchId, cur);
+          return result
+            ? { written: true, result }
+            : { written: false, reason: 'JOB_INACTIVE', current: cur };
+        },
+        { timeout: WRITE_TX_TIMEOUT_MS },
+      );
+    } catch (err) {
+      return {
+        written: false,
+        reason: 'TX_FAILED',
+        current: null,
+        error: err instanceof Error ? err.message.slice(0, 300) : String(err),
+      };
+    }
+  }
+
+  /** Compute + persist the opportunity score and decision for one locked JobMatch. */
+  private async computeAndWrite(
+    tx: Prisma.TransactionClient,
+    matchId: string,
+    revision: number,
+  ): Promise<OpportunityResult | null> {
+    const match = await tx.jobMatch.findUnique({
       where: { id: matchId },
       include: {
         job: { include: { company: { include: { intelligence: true } } } },
@@ -193,7 +289,7 @@ export class OpportunityService {
         growthScore: match.job.company.intelligence?.growthScore ?? null,
         // Prefer postedAt: firstSeenAt spikes on a company's FIRST crawl
         // (whole board looks "new"), inflating the hiring-activity signal.
-        recentJobs14d: await this.prisma.job.count({
+        recentJobs14d: await tx.job.count({
           where: {
             companyId: match.job.companyId,
             OR: [
@@ -207,7 +303,11 @@ export class OpportunityService {
 
     // The canonical decision, computed once and stored. Role eligibility comes
     // from the JD classification and no score module can overturn it.
-    const elig = await this.eligibilityFor(match.jobId, match.userId);
+    const elig = await this.eligibilityFor(
+      tx,
+      match.jobId,
+      match.resumeVersionId,
+    );
     const ageDays = Math.floor(
       (Date.now() - (match.job.postedAt ?? match.job.firstSeenAt).getTime()) / 86_400_000,
     );
@@ -223,7 +323,7 @@ export class OpportunityService {
       activelyHiring: (match.job.company.intelligence?.activeJobs ?? 0) >= 3,
     });
 
-    await this.prisma.jobMatch.update({
+    await tx.jobMatch.update({
       where: { id: matchId },
       data: {
         opportunityScore: result.opportunityScore,
@@ -249,6 +349,7 @@ export class OpportunityService {
           : 'SKIP',
         decisionVersion: PIPELINE_DECISION_VERSION,
         decidedAt: new Date(),
+        decidedOnRevision: revision,
       },
     });
     return result;
@@ -259,16 +360,23 @@ export class OpportunityService {
    * classification. An unclassified job is never eligible: a job CareerOS has
    * not read cannot be recommended.
    */
-  private async eligibilityFor(jobId: string, userId: string): Promise<Eligibility | null> {
-    const c = await this.prisma.jobClassification.findFirst({
+  private async eligibilityFor(
+    tx: Prisma.TransactionClient,
+    jobId: string,
+    resumeVersionId: string,
+  ): Promise<Eligibility | null> {
+    const c = await tx.jobClassification.findFirst({
       where: { jobId },
       orderBy: { classifierVersion: 'desc' },
     });
     if (!c) return null;
 
-    const version = await this.prisma.resumeVersion.findFirst({
-      where: { resume: { userId, isPrimary: true }, activatedAt: { not: null } },
-      orderBy: { versionNumber: 'desc' },
+    // The match's OWN resume version, by id. This read "the newest activated version" until
+    // 2026-11-25, so a decision for a v1 match made after v2 was activated used v2's skills and
+    // years. Read inside the decision transaction, after the revision gate, so it is the profile
+    // of exactly the revision the decision records.
+    const version = await tx.resumeVersion.findUnique({
+      where: { id: resumeVersionId },
       select: { confirmedProfile: true, parsedJson: true },
     });
     const confirmed = version?.confirmedProfile as

@@ -6,11 +6,21 @@ import { countrySql } from './location-filter';
 import { EMBEDDING_PROVIDER, LLM_PROVIDER } from '../ai/llm.provider';
 import type { EmbeddingProvider, LlmProvider } from '../ai/llm.provider';
 import { NotificationsService } from '../notifications/notifications.service';
-import { OpportunityService } from '../opportunity/opportunity.service';
+import {
+  OpportunityService,
+  type OpportunityResult,
+} from '../opportunity/opportunity.service';
 import type { ParsedResume } from '../resumes/resume-intelligence.service';
 import { CLASSIFIER_VERSION, JobClassifierService } from './job-classifier.service';
-import { PIPELINE_DECISION_VERSION } from './pipeline-version';
 import { bindingDecisionExists } from './binding-decision.sql';
+import {
+  countDiscard,
+  logDiscard,
+  writeGateDecision,
+  writeScores,
+  type DiscardCounts,
+  type WritePath,
+} from './match-writes';
 import {
   DEFAULT_ROLE_PROFILE,
   eligibility,
@@ -143,7 +153,16 @@ export interface ReconcileReport {
   notified: number;
   duplicateNotificationsPrevented: number;
   failures: number;
+  /** Writes the write-time guard refused, by `stage:reason` (e.g. `decision:ALREADY_DECIDED`). */
+  discarded: DiscardCounts;
   topChanges: ScoreChange[];
+}
+
+/** The resume a run scores with: the profile, and the revision read in the same statement. */
+interface ResumeContext {
+  resumeVersionId: string;
+  profileRevision: number;
+  parsed: ParsedResume;
 }
 
 function emptyReconcileReport(): ReconcileReport {
@@ -163,6 +182,7 @@ function emptyReconcileReport(): ReconcileReport {
     notified: 0,
     duplicateNotificationsPrevented: 0,
     failures: 0,
+    discarded: {},
     topChanges: [],
   };
 }
@@ -206,19 +226,81 @@ export class MatchingService {
     this.logger.log(`Prefilter: ${candidates.length} candidates by cosine similarity`);
 
     // Role eligibility before scoring — similarity ranks, it never admits.
-    const { eligible, rejected, needsReview } = await this.gateByRole(userId, candidates);
-    await this.recordGateRejections(userId, resume.resumeVersionId, rejected);
-    await this.recordNeedsReview(userId, resume.resumeVersionId, needsReview);
+    const { eligible, rejected, needsReview } = await this.gateByRole(
+      userId,
+      candidates,
+      resume.resumeVersionId,
+    );
+    const discarded: DiscardCounts = {};
+    await this.recordGateRejections(
+      userId,
+      resume,
+      rejected,
+      'generate',
+      discarded,
+    );
+    await this.recordNeedsReview(
+      userId,
+      resume,
+      needsReview,
+      'generate',
+      discarded,
+    );
     const toScore = eligible.slice(0, LLM_SCORE_TOP_N);
-    const { matchIds } = await this.scoreAndUpsert(userId, resume, toScore);
+    const { matchIds } = await this.scoreAndUpsert(
+      userId,
+      resume,
+      toScore,
+      'generate',
+      discarded,
+    );
 
-    // Opportunity scoring + notification (memory prevents bulk-run spam).
+    // Opportunity scoring + notification (memory prevents bulk-run spam). Only a decision this
+    // run actually wrote may alert.
     for (const id of matchIds) {
-      await this.opportunity.scoreMatch(id);
-      await this.notifications.maybeNotifyMatch(id);
+      if (await this.decide(id, resume, 'generate', discarded))
+        await this.notifications.maybeNotifyMatch(id);
     }
 
     return { matched: matchIds.length, scanned: candidates.length };
+  }
+
+  /**
+   * Evaluate-mode decision write for a match this run scored. The result when written; null when
+   * nothing was written — the job is no longer active, or the write-time guard refused it (another
+   * path decided first, the profile changed, the scores are not this revision's). A refusal is
+   * logged and counted, and nothing may be announced for it.
+   */
+  private async decide(
+    matchId: string,
+    resume: ResumeContext,
+    path: WritePath,
+    discarded: DiscardCounts,
+  ): Promise<OpportunityResult | null> {
+    const outcome = await this.opportunity.decideMatch(matchId, {
+      mode: 'evaluate',
+      profileRevision: resume.profileRevision,
+    });
+    if (outcome.written) return outcome.result;
+    if (outcome.reason !== 'NOT_FOUND' && outcome.reason !== 'JOB_INACTIVE') {
+      countDiscard(discarded, 'decision', outcome.reason);
+      const row = await this.prisma.jobMatch.findUnique({
+        where: { id: matchId },
+        select: { userId: true, jobId: true },
+      });
+      logDiscard(this.logger, {
+        path,
+        stage: 'decision',
+        reason: outcome.reason,
+        userId: row?.userId ?? '?',
+        resumeVersionId: resume.resumeVersionId,
+        jobId: row?.jobId ?? '?',
+        mine: resume.profileRevision,
+        current: outcome.current,
+        error: outcome.error,
+      });
+    }
+    return null;
   }
 
   /**
@@ -247,7 +329,7 @@ export class MatchingService {
     let matched = 0;
     let notified = 0;
     for (const user of users) {
-      let resume;
+      let resume: ResumeContext;
       try {
         resume = await this.getPrimaryResumeContext(user.id);
       } catch {
@@ -255,9 +337,7 @@ export class MatchingService {
       }
 
       const countries = await this.preferredCountries(user.id);
-      const resumeVersionId = (resume as { resumeVersionId: string })
-        .resumeVersionId;
-      const profileUpdatedAt = await this.profileUpdatedAt(resumeVersionId);
+      const { resumeVersionId, profileRevision } = resume;
       const candidates = await this.prisma.$queryRaw<
         { id: string; title: string; description: string; similarity: number }[]
       >`
@@ -273,19 +353,31 @@ export class MatchingService {
           AND NOT ${bindingDecisionExists({
             userId: user.id,
             resumeVersionId,
-            profileUpdatedAt,
+            profileRevision,
           })}
         ORDER BY je.vector <=> re.vector
         LIMIT 10
       `;
       if (candidates.length === 0) continue;
 
-      const { eligible } = await this.gateByRole(user.id, candidates);
+      const { eligible } = await this.gateByRole(
+        user.id,
+        candidates,
+        resumeVersionId,
+      );
       if (eligible.length === 0) continue;
-      const { matchIds } = await this.scoreAndUpsert(user.id, resume, eligible);
+      const discarded: DiscardCounts = {};
+      const { matchIds } = await this.scoreAndUpsert(
+        user.id,
+        resume,
+        eligible,
+        'incremental',
+        discarded,
+      );
       matched += matchIds.length;
       for (const id of matchIds) {
-        await this.opportunity.scoreMatch(id);
+        if (!(await this.decide(id, resume, 'incremental', discarded)))
+          continue;
         if (await this.notifications.maybeNotifyMatch(id)) notified++;
       }
     }
@@ -301,42 +393,96 @@ export class MatchingService {
    * the notification gate over the results.
    */
   /** Rescore every user — the post-deploy sweep after a decision-logic change. */
-  async rescoreAllUsers(): Promise<{ users: number; rescored: number; notified: number }> {
+  async rescoreAllUsers(): Promise<{
+    users: number;
+    rescored: number;
+    notified: number;
+    pending: number;
+  }> {
     const users = await this.prisma.user.findMany({ select: { id: true } });
     let rescored = 0;
     let notified = 0;
+    let pending = 0;
     for (const u of users) {
       const r = await this.rescoreExisting(u.id);
       rescored += r.rescored;
       notified += r.notified;
+      pending += r.pending;
     }
-    return { users: users.length, rescored, notified };
+    return { users: users.length, rescored, notified, pending };
   }
 
-  async rescoreExisting(userId: string): Promise<{ rescored: number; notified: number }> {
+  /**
+   * Explicit re-decision of the active version's matches from their stored scores (no LLM). It may
+   * replace a binding decision — that is what it is for — but only from scores computed on the
+   * CURRENT profile revision (design R7, option (i), owner-approved 2026-11-25). A match whose
+   * scores predate the last profile save is left open for a fresh LLM score and counted in
+   * `pending`; re-deciding it from the old scores would make them binding against the corrected
+   * profile, which is what this used to do.
+   */
+  async rescoreExisting(
+    userId: string,
+  ): Promise<{ rescored: number; notified: number; pending: number }> {
     // Only the active version's matches drive recommendations; older versions
     // are kept for outcome analytics and must never be re-scored or re-notified.
-    const activeVersionId = await this.activeResumeVersionId(userId);
-    if (!activeVersionId) return { rescored: 0, notified: 0 };
-    const matches = await this.prisma.jobMatch.findMany({
-      where: { userId, resumeVersionId: activeVersionId, job: { status: 'ACTIVE' } },
-      select: { id: true },
+    const active = await this.prisma.resumeVersion.findFirst({
+      where: {
+        resume: { userId, isPrimary: true },
+        activatedAt: { not: null },
+      },
+      orderBy: { versionNumber: 'desc' },
+      select: { id: true, profileRevision: true },
     });
+    if (!active) return { rescored: 0, notified: 0, pending: 0 };
+    const matches = await this.prisma.jobMatch.findMany({
+      where: { userId, resumeVersionId: active.id, job: { status: 'ACTIVE' } },
+      select: { id: true, jobId: true },
+    });
+    let rescored = 0;
     let notified = 0;
+    let pending = 0;
     for (const m of matches) {
-      await this.opportunity.scoreMatch(m.id);
+      const outcome = await this.opportunity.decideMatch(m.id, {
+        mode: 'redecide',
+        profileRevision: active.profileRevision,
+      });
+      if (!outcome.written) {
+        // Both leave the match open for a fresh score, so both count as pending:
+        //   SCORES_STALE   its scores predate the current profile (expected after every save, so
+        //                  counted but not logged per row: not an overlap event);
+        //   STALE_PROFILE  the profile was saved while this rescore ran (an overlap: logged too).
+        if (
+          outcome.reason === 'SCORES_STALE' ||
+          outcome.reason === 'STALE_PROFILE'
+        )
+          pending++;
+        if (
+          outcome.reason !== 'SCORES_STALE' &&
+          outcome.reason !== 'NOT_FOUND' &&
+          outcome.reason !== 'JOB_INACTIVE'
+        )
+          logDiscard(this.logger, {
+            path: 'rescore',
+            stage: 'decision',
+            reason: outcome.reason,
+            userId,
+            resumeVersionId: active.id,
+            jobId: m.jobId,
+            mine: active.profileRevision,
+            current: outcome.current,
+            error: outcome.error,
+          });
+        continue;
+      }
+      rescored++;
       if (await this.notifications.maybeNotifyMatch(m.id)) notified++;
     }
-    return { rescored: matches.length, notified };
-  }
-
-  /** When the version's confirmed profile last changed; epoch before any edit (every decision current). */
-  private async profileUpdatedAt(resumeVersionId: string): Promise<Date> {
-    const version = await this.prisma.resumeVersion.findUnique({
-      where: { id: resumeVersionId },
-      select: { profileUpdatedAt: true },
-    });
-    return version?.profileUpdatedAt ?? new Date(0);
+    if (pending > 0)
+      this.logger.log(
+        `rescore ${userId} v=${active.id} rev=${active.profileRevision}: ${rescored} re-decided, ` +
+          `${pending} left open for a fresh score (scores or profile changed since)`,
+      );
+    return { rescored, notified, pending };
   }
 
   /**
@@ -406,14 +552,11 @@ export class MatchingService {
     const exhausted = await this.budgetExhausted();
     if (exhausted) throw new AiSpendBlockedError(exhausted);
 
+    // The profile and its revision, read together. A resume version is not a profile:
+    // correcting the skills on version 2 raises its revision, which re-opens version 2's
+    // matches, and refuses the writes of any run that read the profile before the save.
     const resume = await this.getPrimaryResumeContext(userId);
     const countries = await this.preferredCountries(userId);
-
-    // A resume version is not a profile. Correcting the skills on version 2
-    // must re-score version 2's matches.
-    const profileUpdatedAt = await this.profileUpdatedAt(
-      resume.resumeVersionId,
-    );
 
     // Actionable-first: only jobs a human could still act on (<= RECONCILE_MAX_AGE
     // days). 51% of the India pool is 90d+ zombie listings — ranking purely by
@@ -440,7 +583,7 @@ export class MatchingService {
         AND NOT ${bindingDecisionExists({
           userId,
           resumeVersionId: resume.resumeVersionId,
-          profileUpdatedAt,
+          profileRevision: resume.profileRevision,
         })}
       -- FRESHNESS TIERS BEFORE SIMILARITY (2026-08-15). Ordering purely by
       -- similarity meant a 40-day-old listing at 0.85 was evaluated ahead of a
@@ -461,20 +604,29 @@ export class MatchingService {
     if (candidates.length === 0) return emptyReconcileReport();
 
     // Hard role gate before any personalized LLM call.
-    const gate = await this.gateByRole(userId, candidates);
+    const gate = await this.gateByRole(
+      userId,
+      candidates,
+      resume.resumeVersionId,
+    );
     this.logger.log(
       `role gate: ${gate.eligible.length}/${candidates.length} eligible · ` +
         Object.entries(gate.rejectedByCode)
           .map(([k, v]) => `${k}=${v}`)
           .join(' '),
     );
+    const report = emptyReconcileReport();
+    report.inspected = candidates.length;
+
     // Record refusals BEFORE the early return: a run where nothing is eligible
     // is exactly the run that must clear those slots, or the next run inspects
     // the identical 60 jobs and the pipeline never advances.
     const recorded = await this.recordGateRejections(
       userId,
-      resume.resumeVersionId,
+      resume,
       gate.rejected,
+      'reconcile',
+      report.discarded,
     );
     if (recorded > 0) this.logger.log(`recorded ${recorded} gate refusals as decided SKIPs`);
 
@@ -482,16 +634,14 @@ export class MatchingService {
     // consuming candidate slots on every tick — the same early return applies.
     const escalated = await this.recordNeedsReview(
       userId,
-      resume.resumeVersionId,
+      resume,
       gate.needsReview,
+      'reconcile',
+      report.discarded,
     );
     if (escalated > 0) this.logger.log(`escalated ${escalated} jobs to Needs Review`);
 
-    if (gate.eligible.length === 0) {
-      const empty = emptyReconcileReport();
-      empty.inspected = candidates.length;
-      return empty;
-    }
+    if (gate.eligible.length === 0) return report;
 
     // Baseline from the previous resume version, so we can report the delta
     // rather than just "60 scored".
@@ -501,26 +651,29 @@ export class MatchingService {
       gate.eligible.map((c) => c.id),
     );
 
-    const { matchIds, failedJobIds } = await this.scoreAndUpsert(userId, resume, gate.eligible);
+    const { matchIds, failedJobIds } = await this.scoreAndUpsert(
+      userId,
+      resume,
+      gate.eligible,
+      'reconcile',
+      report.discarded,
+    );
 
-    const report = emptyReconcileReport();
-    report.inspected = candidates.length;
     report.created = matchIds.length;
     report.failures = failedJobIds.length;
     const deltas: number[] = [];
 
     for (const id of matchIds) {
-      let result;
-      try {
-        result = await this.opportunity.scoreMatch(id);
-      } catch (err) {
-        report.failures++;
-        this.logger.error(
-          `reconcile scoreMatch ${id} failed: ${err instanceof Error ? err.message : err}`,
-        );
-        continue;
-      }
-      const score = result?.opportunityScore ?? 0;
+      // Refused or not written: nothing to report and nothing to announce. A guard refusal is
+      // counted in report.discarded; a failed transaction there is TX_FAILED.
+      const result = await this.decide(
+        id,
+        resume,
+        'reconcile',
+        report.discarded,
+      );
+      if (!result) continue;
+      const score = result.opportunityScore;
       const match = await this.prisma.jobMatch.findUnique({
         where: { id },
         select: { jobId: true, job: { select: { title: true, company: { select: { name: true } } } } },
@@ -584,7 +737,12 @@ export class MatchingService {
       `Reconcile ${userId} v=${resume.resumeVersionId}: ${report.inspected} inspected, ` +
         `${report.increased}↑ ${report.decreased}↓ ${report.unchanged}= avg ${report.averageScoreChange}, ` +
         `${report.apply} APPLY (${report.notified} notified, ${report.duplicateNotificationsPrevented} suppressed), ` +
-        `${report.consider} CONSIDER, ${report.failures} failed`,
+        `${report.consider} CONSIDER, ${report.failures} failed` +
+        (Object.keys(report.discarded).length
+          ? `, discarded ${Object.entries(report.discarded)
+              .map(([k, v]) => `${k}=${v}`)
+              .join(' ')}`
+          : ''),
     );
     return report;
   }
@@ -602,6 +760,8 @@ export class MatchingService {
   private async gateByRole(
     userId: string,
     candidates: { id: string; title: string; description: string }[],
+    /** The run's resume version: the gate judges against ITS profile, not whichever is active now. */
+    resumeVersionId: string,
   ): Promise<{
     eligible: typeof candidates;
     rejectedByCode: Record<string, number>;
@@ -700,11 +860,14 @@ export class MatchingService {
       this.logger.log(`classified ${classified.length}/${unclassified.length}`);
     }
 
-    const profile = { ...DEFAULT_ROLE_PROFILE, yearsExperience: await this.userYears(userId) };
+    const profile = {
+      ...DEFAULT_ROLE_PROFILE,
+      yearsExperience: await this.versionYears(resumeVersionId),
+    };
     // Standing career-direction signal: disciplines the user said "No" to are
     // excluded outright, even when the skill match is otherwise fine.
     const [userSkills, noDisciplines] = await Promise.all([
-      this.confirmedSkills(userId),
+      this.versionSkills(resumeVersionId),
       this.excludedDisciplines(userId),
     ]);
     const eligible: typeof candidates = [];
@@ -782,10 +945,19 @@ export class MatchingService {
    */
   private async recordGateRejections(
     userId: string,
-    resumeVersionId: string,
+    resume: ResumeContext,
     rejected: { id: string; code: string; reason: string }[],
+    path: WritePath,
+    discarded: DiscardCounts,
   ): Promise<number> {
-    return this.recordGateDecisions(userId, resumeVersionId, rejected, 'SKIP');
+    return this.recordGateDecisions(
+      userId,
+      resume,
+      rejected,
+      'SKIP',
+      path,
+      discarded,
+    );
   }
 
   /**
@@ -815,10 +987,19 @@ export class MatchingService {
    */
   private async recordNeedsReview(
     userId: string,
-    resumeVersionId: string,
+    resume: ResumeContext,
     uncertain: { id: string; code: string; reason: string }[],
+    path: WritePath,
+    discarded: DiscardCounts,
   ): Promise<number> {
-    return this.recordGateDecisions(userId, resumeVersionId, uncertain, 'NEEDS_REVIEW');
+    return this.recordGateDecisions(
+      userId,
+      resume,
+      uncertain,
+      'NEEDS_REVIEW',
+      path,
+      discarded,
+    );
   }
 
   /**
@@ -828,54 +1009,61 @@ export class MatchingService {
    * are excluded from the candidate query by the same predicate and both
    * re-open together when the version is bumped. Two near-identical upserts
    * maintained separately is precisely how the decisionVersion split-brain
-   * happened; there is one upsert here on purpose.
+   * happened; there is one writer here on purpose (writeGateDecision).
+   *
+   * Through the write-time guard: a gate outcome never replaces a binding
+   * decision another path wrote meanwhile, and never lands for a profile that
+   * changed after this run read it.
    */
   private async recordGateDecisions(
     userId: string,
-    resumeVersionId: string,
+    resume: ResumeContext,
     rows: { id: string; code: string; reason: string }[],
     verdict: 'SKIP' | 'NEEDS_REVIEW',
+    path: WritePath,
+    discarded: DiscardCounts,
   ): Promise<number> {
     if (rows.length === 0) return 0;
     const now = new Date();
     let written = 0;
     for (const r of rows) {
-      await this.prisma.jobMatch.upsert({
-        where: { userId_jobId_resumeVersionId: { userId, jobId: r.id, resumeVersionId } },
-        create: {
-          userId,
-          jobId: r.id,
-          resumeVersionId,
-          // No personalized scoring happened — the gate decided before any LLM
-          // call. Zero is "not scored", not "scored badly"; verdictCode carries
-          // the real explanation.
-          overallScore: 0,
-          technicalScore: 0,
-          experienceScore: 0,
-          verdict,
-          verdictCode: r.code,
-          verdictReason: r.reason,
-          decidedAt: now,
-          decisionVersion: PIPELINE_DECISION_VERSION,
-        },
-        update: {
-          verdict,
-          verdictCode: r.code,
-          verdictReason: r.reason,
-          decidedAt: now,
-          decisionVersion: PIPELINE_DECISION_VERSION,
-        },
+      const outcome = await writeGateDecision(this.prisma, {
+        userId,
+        jobId: r.id,
+        resumeVersionId: resume.resumeVersionId,
+        profileRevision: resume.profileRevision,
+        verdict,
+        code: r.code,
+        reason: r.reason,
+        decidedAt: now,
       });
-      written++;
+      if (outcome.written) {
+        written++;
+        continue;
+      }
+      countDiscard(discarded, 'gate', outcome.reason);
+      logDiscard(this.logger, {
+        path,
+        stage: 'gate',
+        reason: outcome.reason,
+        userId,
+        resumeVersionId: resume.resumeVersionId,
+        jobId: r.id,
+        mine: resume.profileRevision,
+        current: outcome.current,
+        error: outcome.error,
+      });
     }
     return written;
   }
 
-  /** Confirmed skills from the active resume — for off-path discipline checks. */
-  private async confirmedSkills(userId: string): Promise<string[]> {
-    const v = await this.prisma.resumeVersion.findFirst({
-      where: { resume: { userId, isPrimary: true }, activatedAt: { not: null } },
-      orderBy: { versionNumber: 'desc' },
+  /**
+   * Confirmed skills of one resume version — for off-path discipline checks. By version id, not
+   * "the active version": a run judges against the profile it started with (design R4).
+   */
+  private async versionSkills(resumeVersionId: string): Promise<string[]> {
+    const v = await this.prisma.resumeVersion.findUnique({
+      where: { id: resumeVersionId },
       select: { confirmedProfile: true },
     });
     return (v?.confirmedProfile as { skills?: string[] } | null)?.skills ?? [];
@@ -900,11 +1088,10 @@ export class MatchingService {
     });
   }
 
-  /** Years of experience from the active, confirmed resume profile. */
-  private async userYears(userId: string): Promise<number> {
-    const v = await this.prisma.resumeVersion.findFirst({
-      where: { resume: { userId, isPrimary: true }, activatedAt: { not: null } },
-      orderBy: { versionNumber: 'desc' },
+  /** Years of experience from one resume version's confirmed profile (by id; see versionSkills). */
+  private async versionYears(resumeVersionId: string): Promise<number> {
+    const v = await this.prisma.resumeVersion.findUnique({
+      where: { id: resumeVersionId },
       select: { confirmedProfile: true, parsedJson: true },
     });
     const years =
@@ -1029,8 +1216,10 @@ export class MatchingService {
 
   private async scoreAndUpsert(
     userId: string,
-    resume: { resumeVersionId: string; parsed: ParsedResume },
+    resume: ResumeContext,
     toScore: { id: string; title: string; description: string }[],
+    path: WritePath = 'reconcile',
+    discarded: DiscardCounts = {},
   ): Promise<{ matchIds: string[]; failedJobIds: string[] }> {
     const matchIds: string[] = [];
     const failedJobIds: string[] = [];
@@ -1041,7 +1230,7 @@ export class MatchingService {
       // One malformed model response must not destroy the whole run. On
       // 2026-07-09 a batch of 5 aborted a 312-job reconcile at minute four and
       // no report was ever written. Losing five scores beats losing all of them.
-      let scores;
+      let scores: JobScore[];
       try {
         scores = await this.scoreBatch(resume.parsed, batch);
       } catch (err) {
@@ -1064,37 +1253,37 @@ export class MatchingService {
       }
 
       for (const s of scores) {
-        const row = await this.prisma.jobMatch.upsert({
-          // Keyed on the resume version: re-running for the same version is
-          // idempotent, a new version writes a new row beside the old one.
-          where: {
-            userId_jobId_resumeVersionId: {
-              userId,
-              jobId: s.jobId,
-              resumeVersionId: resume.resumeVersionId,
-            },
-          },
-          create: {
-            userId,
-            jobId: s.jobId,
-            resumeVersionId: resume.resumeVersionId,
-            overallScore: s.overallScore,
-            technicalScore: s.technicalScore,
-            experienceScore: s.experienceScore,
-            missingSkills: s.missingSkills,
-            reasoning: s.reasoning,
-          },
-          update: {
-            resumeVersionId: resume.resumeVersionId,
-            overallScore: s.overallScore,
-            technicalScore: s.technicalScore,
-            experienceScore: s.experienceScore,
-            missingSkills: s.missingSkills,
-            reasoning: s.reasoning,
-          },
-          select: { id: true },
+        // Keyed on the resume version: re-running for the same version is idempotent, a new
+        // version writes a new row beside the old one. Through the write-time guard: scores never
+        // land on a row another path has decided meanwhile, or for a profile that changed after
+        // this run read it — and only a row whose scores this run wrote goes on to a decision.
+        const outcome = await writeScores(this.prisma, {
+          userId,
+          jobId: s.jobId,
+          resumeVersionId: resume.resumeVersionId,
+          profileRevision: resume.profileRevision,
+          overallScore: s.overallScore,
+          technicalScore: s.technicalScore,
+          experienceScore: s.experienceScore,
+          missingSkills: s.missingSkills,
+          reasoning: s.reasoning,
         });
-        matchIds.push(row.id);
+        if (outcome.written) {
+          matchIds.push(outcome.id);
+          continue;
+        }
+        countDiscard(discarded, 'score', outcome.reason);
+        logDiscard(this.logger, {
+          path,
+          stage: 'score',
+          reason: outcome.reason,
+          userId,
+          resumeVersionId: resume.resumeVersionId,
+          jobId: s.jobId,
+          mine: resume.profileRevision,
+          current: outcome.current,
+          error: outcome.error,
+        });
       }
     }
     return { matchIds, failedJobIds };
@@ -1462,7 +1651,14 @@ export class MatchingService {
     };
   }
 
-  private async getPrimaryResumeContext(userId: string) {
+  /**
+   * The profile a run scores with AND its profileRevision, from the same row in ONE statement.
+   * Two separate reads could pair an old profile with a newer revision and let a stale result
+   * through the write-time guard.
+   */
+  private async getPrimaryResumeContext(
+    userId: string,
+  ): Promise<ResumeContext> {
     const version = await this.prisma.resumeVersion.findFirst({
       where: { resume: { userId, isPrimary: true }, activatedAt: { not: null } },
       orderBy: { versionNumber: 'desc' },
@@ -1483,7 +1679,11 @@ export class MatchingService {
         'Primary resume is not parsed yet — run POST /resumes/versions/:id/parse first',
       );
     }
-    return { resumeVersionId: version.id, parsed: structured };
+    return {
+      resumeVersionId: version.id,
+      profileRevision: version.profileRevision,
+      parsed: structured,
+    };
   }
 
   /** Embed specific jobs (embed-at-ingest path — called by EmbedProcessor). */
