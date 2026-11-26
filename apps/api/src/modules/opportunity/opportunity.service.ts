@@ -4,6 +4,10 @@ import { createHash } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { decide } from '../notifications/decision';
 import {
+  recordCorrectionIfOwed,
+  type CorrectionCause,
+} from '../notifications/alert-corrections';
+import {
   actionFor,
   DEFAULT_ROLE_PROFILE,
   eligibility,
@@ -196,10 +200,15 @@ export class OpportunityService {
           if (cur !== opts.profileRevision)
             return { written: false, reason: 'STALE_PROFILE', current: cur };
 
+          // The locked row's verdict is `old` for the correction hook (Option 2, 5.1a).
           const [row] = await tx.$queryRaw<
-            { scored: number | null; notBinding: boolean }[]
+            {
+              scored: number | null;
+              verdict: string | null;
+              notBinding: boolean;
+            }[]
           >`
-            SELECT m."scoredOnRevision" AS scored, ${rowIsNotBinding(cur)} AS "notBinding"
+            SELECT m."scoredOnRevision" AS scored, m.verdict::text AS verdict, ${rowIsNotBinding(cur)} AS "notBinding"
             FROM job_matches m WHERE m.id = ${matchId}
             FOR UPDATE OF m`;
           if (!row)
@@ -211,7 +220,10 @@ export class OpportunityService {
 
           if (this.beforeDecisionWrite) await this.beforeDecisionWrite(matchId);
 
-          const result = await this.computeAndWrite(tx, matchId, cur);
+          const result = await this.computeAndWrite(tx, matchId, cur, {
+            oldVerdict: row.verdict,
+            cause: opts.mode === 'redecide' ? 'rescore' : 'evaluation',
+          });
           return result
             ? { written: true, result }
             : { written: false, reason: 'JOB_INACTIVE', current: cur };
@@ -228,11 +240,15 @@ export class OpportunityService {
     }
   }
 
-  /** Compute + persist the opportunity score and decision for one locked JobMatch. */
+  /**
+   * Compute + persist the opportunity score and decision for one locked JobMatch. When the
+   * verdict changes from APPLY, the correction is recorded in the same transaction (Option 2).
+   */
   private async computeAndWrite(
     tx: Prisma.TransactionClient,
     matchId: string,
     revision: number,
+    correction: { oldVerdict: string | null; cause: CorrectionCause },
   ): Promise<OpportunityResult | null> {
     const match = await tx.jobMatch.findUnique({
       where: { id: matchId },
@@ -351,6 +367,16 @@ export class OpportunityService {
         decidedAt: new Date(),
         decidedOnRevision: revision,
       },
+    });
+    await recordCorrectionIfOwed(tx, {
+      userId: match.userId,
+      jobId: match.jobId,
+      matchId,
+      oldVerdict: correction.oldVerdict,
+      newVerdict: decision.verdict,
+      code: decision.code,
+      reason: decision.reasons.join('\n') || null,
+      cause: correction.cause,
     });
     return result;
   }

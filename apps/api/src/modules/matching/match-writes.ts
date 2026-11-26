@@ -1,6 +1,7 @@
 import type { Logger } from '@nestjs/common';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { randomUUID } from 'crypto';
+import { recordCorrectionIfOwed } from '../notifications/alert-corrections';
 import { rowIsNotBinding } from './binding-decision.sql';
 import { PIPELINE_DECISION_VERSION } from './pipeline-version';
 
@@ -124,10 +125,30 @@ export async function writeScores(
 }
 
 /**
+ * Test seam: runs inside writeGateDecision's transaction, after step 1 found no row and before
+ * the insert of step 3. Never set in production. K20 uses it to create the row from a second
+ * connection in that window.
+ */
+export const gateWriteTestHooks: { afterEmptyRead?: () => Promise<void> } = {};
+
+/**
  * Store one gate outcome (SKIP or NEEDS_REVIEW) as a decision. Gate decisions read the confirmed
  * skills and years, so they carry the profile revision too. They are not made from scores:
  * scoredOnRevision is cleared, so a rescore can never re-decide them from placeholder zeros or from
  * scores left over from an earlier evaluation.
+ *
+ * Option 2 (design revision 6, 5.1b): a gate write can turn an alerted APPLY into SKIP or
+ * NEEDS_REVIEW, so it must know the verdict it replaces. One upsert cannot report that
+ * (RETURNING sees only the new row), so the write is split, inside this one transaction:
+ *   1. read and lock the row: SELECT … FOR UPDATE. If another transaction holds it, this waits
+ *      and then reads the committed version;
+ *   2. a row exists: binding → nothing written (ALREADY_DECIDED); otherwise UPDATE it, under
+ *      that lock, with rowIsNotBinding kept as a second guard. `old` is its verdict;
+ *   3. no row: INSERT … ON CONFLICT DO NOTHING. Nothing returned means another transaction
+ *      created the row after step 1: nothing is written (ALREADY_DECIDED), and the next tick
+ *      judges the job again. A row this write did not read is never overwritten.
+ * Then the correction hook runs (cause 'gate'). Lock order: resume_versions, the match row,
+ * then the alert lock (taken only for APPLY → non-APPLY).
  */
 export async function writeGateDecision(
   db: Db,
@@ -148,9 +169,56 @@ export async function writeGateDecision(
         const cur = await lockRevision(tx, input.resumeVersionId);
         if (cur !== input.profileRevision)
           return { written: false, reason: 'STALE_PROFILE', current: cur };
+        const alreadyDecided = {
+          written: false,
+          reason: 'ALREADY_DECIDED',
+          current: cur,
+        } as const;
+
+        // Step 1: read and lock the row.
+        const [row] = await tx.$queryRaw<
+          { id: string; verdict: string | null; notBinding: boolean }[]
+        >`
+          SELECT m.id, m.verdict, ${rowIsNotBinding(cur)} AS "notBinding"
+          FROM job_matches m
+          WHERE m."userId" = ${input.userId} AND m."jobId" = ${input.jobId}
+            AND m."resumeVersionId" = ${input.resumeVersionId}
+          FOR UPDATE OF m`;
+
+        if (row) {
+          // Step 2: the row is locked until COMMIT.
+          if (!row.notBinding) return alreadyDecided;
+          const updated = await tx.$queryRaw<{ id: string }[]>`
+            UPDATE job_matches AS m SET
+              verdict = ${input.verdict},
+              "verdictCode" = ${input.code},
+              "verdictReason" = ${input.reason},
+              "decidedAt" = ${input.decidedAt},
+              "decisionVersion" = ${PIPELINE_DECISION_VERSION},
+              "decidedOnRevision" = ${cur},
+              "scoredOnRevision" = NULL
+            WHERE m.id = ${row.id} AND ${rowIsNotBinding(cur)}
+            RETURNING m.id`;
+          if (updated.length === 0) return alreadyDecided; // the second guard; unreachable under the lock
+          await recordCorrectionIfOwed(tx, {
+            userId: input.userId,
+            jobId: input.jobId,
+            matchId: row.id,
+            oldVerdict: row.verdict,
+            newVerdict: input.verdict,
+            code: input.code,
+            reason: input.reason,
+            cause: 'gate',
+          });
+          return { written: true, id: row.id };
+        }
+
+        // Step 3: no row. A new row has no earlier alert, so no correction is possible.
+        if (gateWriteTestHooks.afterEmptyRead)
+          await gateWriteTestHooks.afterEmptyRead();
         // No personalized scoring happened — the gate decided before any LLM call. Zero is "not
         // scored", not "scored badly"; verdictCode carries the real explanation.
-        const rows = await tx.$queryRaw<{ id: string }[]>`
+        const inserted = await tx.$queryRaw<{ id: string }[]>`
           INSERT INTO job_matches AS m (
             id, "userId", "jobId", "resumeVersionId",
             "overallScore", "technicalScore", "experienceScore",
@@ -162,19 +230,11 @@ export async function writeGateDecision(
             ${input.verdict}, ${input.code}, ${input.reason}, ${input.decidedAt}, ${PIPELINE_DECISION_VERSION},
             ${cur}, NULL
           )
-          ON CONFLICT ("userId", "jobId", "resumeVersionId") DO UPDATE SET
-            verdict = EXCLUDED.verdict,
-            "verdictCode" = EXCLUDED."verdictCode",
-            "verdictReason" = EXCLUDED."verdictReason",
-            "decidedAt" = EXCLUDED."decidedAt",
-            "decisionVersion" = EXCLUDED."decisionVersion",
-            "decidedOnRevision" = EXCLUDED."decidedOnRevision",
-            "scoredOnRevision" = NULL
-          WHERE ${rowIsNotBinding(cur)}
+          ON CONFLICT ("userId", "jobId", "resumeVersionId") DO NOTHING
           RETURNING m.id`;
-        return rows.length
-          ? { written: true, id: rows[0].id }
-          : { written: false, reason: 'ALREADY_DECIDED', current: cur };
+        return inserted.length
+          ? { written: true, id: inserted[0].id }
+          : alreadyDecided;
       },
       { timeout: WRITE_TX_TIMEOUT_MS },
     );

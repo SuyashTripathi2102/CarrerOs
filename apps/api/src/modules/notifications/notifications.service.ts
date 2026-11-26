@@ -23,6 +23,7 @@ import {
   type DeliveryState,
   type SendOutcome,
 } from './alert-delivery';
+import { lockAlert } from './alert-lock';
 import { InlineButton, TelegramChannel, TelegramSendError } from './channels';
 import { publicDashboardUrl } from './dashboard-url';
 import { encodeAppliedToken } from './telegram-callback';
@@ -557,9 +558,12 @@ export class NotificationsService {
     return count === 1;
   }
 
-  /** The per-alert lock claim() and settle() hold for the rest of their transaction. */
+  /**
+   * The per-alert lock claim() and settle() hold for the rest of their transaction. The one
+   * shared definition (alert-lock.ts) is also taken by the correction hook (Option 2).
+   */
   private lockAlert(tx: Prisma.TransactionClient, matchId: string) {
-    return tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`careeros-alert:${matchId}`}, 0))`;
+    return lockAlert(tx, matchId);
   }
 
   /**

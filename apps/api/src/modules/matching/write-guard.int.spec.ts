@@ -576,7 +576,9 @@ describeDb('write-time guard (real Postgres)', () => {
         reason: 'fictional',
         decidedAt: new Date(),
       });
-      await waitForLockWait(db, 'INSERT INTO job_matches');
+      // Since Option 2 (5.1b) the gate write locks the row with its step-1 SELECT … FOR UPDATE
+      // (it used to be the upsert's ON CONFLICT row lock): it really waits on the decision.
+      await waitForLockWait(db, 'SELECT m.id, m.verdict');
       d.release();
       expect((await d.decision).written).toBe(true);
       const decided = await matchRow(db, u.userId, u.job);

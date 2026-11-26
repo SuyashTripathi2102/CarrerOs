@@ -657,8 +657,29 @@ model Notification {
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  // Option 2: the correction or summary covering this alert row, and the alert rows this
+  // message covers (see AlertCorrectionCoverage).
+  coveredBy AlertCorrectionCoverage?  @relation("CoveredAlert")
+  covers    AlertCorrectionCoverage[] @relation("CoveringMessage")
+
   @@index([userId, readAt])
   @@map("notifications")
+}
+
+/// Option 2 (design revision 6): which alert rows each correction or summary covers.
+/// The primary key on alertRowId makes "every alert row is covered by at most one live
+/// message" (C2) hold in the database itself. messageRowId is the correction row, or the
+/// summary row once a summary has absorbed the correction (a transfer, never a release).
+model AlertCorrectionCoverage {
+  alertRowId   String   @id
+  messageRowId String
+  createdAt    DateTime @default(now())
+
+  alert   Notification @relation("CoveredAlert", fields: [alertRowId], references: [id], onDelete: Cascade)
+  message Notification @relation("CoveringMessage", fields: [messageRowId], references: [id], onDelete: Cascade)
+
+  @@index([messageRowId])
+  @@map("alert_correction_coverage")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
