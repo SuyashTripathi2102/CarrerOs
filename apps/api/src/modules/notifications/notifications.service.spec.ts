@@ -274,7 +274,7 @@ describe('delivery contract', () => {
   });
 
   it('keeps one row per alert: a retry reuses it, so the in-app list shows the alert once', async () => {
-    const { service, calls, makeDue } = build({ outcomes: ['server'] });
+    const { service, calls, makeDue } = build({ outcomes: ['not-sent'] });
 
     await service.maybeNotifyMatch('match-1');
     makeDue();
@@ -343,9 +343,24 @@ describe('what a failed send leaves behind', () => {
     expect(calls.sends).toHaveLength(0);
   });
 
-  it('a server error is RETRY: held until due, then sent once', async () => {
+  it('a server error (5xx) is UNKNOWN and is never re-sent automatically (D7)', async () => {
     const { service, calls, status, makeDue } = build({
       outcomes: ['server'],
+    });
+
+    await service.maybeNotifyMatch('match-1');
+    makeDue();
+    await service.retryUndelivered();
+    await service.maybeNotifyMatch('match-1');
+
+    expect(status()).toEqual(['UNKNOWN']);
+    expect(calls.sends).toHaveLength(0);
+    expect(calls.marked).toEqual([]);
+  });
+
+  it('a connection that never opened (not-sent) is RETRY: held until due, then sent once', async () => {
+    const { service, calls, status, makeDue } = build({
+      outcomes: ['not-sent'],
     });
 
     await service.maybeNotifyMatch('match-1');
