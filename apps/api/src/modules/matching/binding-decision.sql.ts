@@ -68,8 +68,9 @@ export function bindingRule(profileRevision: number | Prisma.Sql): Prisma.Sql {
 
 /**
  * Candidate selection: job `j` already has a binding decision for this user and resume version.
- * Used by reconcileForUser (the evaluation belt) and matchNewJobs (the incremental path) — B18:
- * until 2026-11-24 matchNewJobs had no such exclusion and re-judged decided, alerted matches.
+ * Used by reconcileForUser (the evaluation belt), matchNewJobs (the incremental path) and
+ * generateForUser's similarJobs. B18: until 2026-11-24 matchNewJobs had no such exclusion and
+ * re-judged decided, alerted matches; B18b (2026-11-25): neither had generateForUser.
  *
  * `profileRevision` is the revision the run read together with the profile it scores with. If the
  * profile changes after that, the run's writes are refused at write time (match-writes.ts).

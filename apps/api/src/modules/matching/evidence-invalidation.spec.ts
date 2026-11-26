@@ -181,10 +181,10 @@ describe('the mirror above must not drift from the SQL', () => {
   const sql = readFileSync(join(__dirname, 'binding-decision.sql.ts'), 'utf8');
   const service = readFileSync(join(__dirname, 'matching.service.ts'), 'utf8');
 
-  it('both scorers exclude jobs with a binding decision through the one shared predicate', () => {
-    // reconcileForUser and matchNewJobs; no third, hand-copied clause.
+  it('all three scorers exclude jobs with a binding decision through the one shared predicate', () => {
+    // reconcileForUser, matchNewJobs and generateForUser (similarJobs, B18b); no hand-copied clause.
     expect(service.match(/AND NOT \$\{bindingDecisionExists\(/g)).toHaveLength(
-      2,
+      3,
     );
     expect(service).not.toMatch(/NOT EXISTS \(\s*SELECT 1 FROM job_matches m/);
   });

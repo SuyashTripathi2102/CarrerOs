@@ -222,7 +222,12 @@ export class MatchingService {
       );
     }
 
-    const candidates = await this.similarJobs(resume.resumeVersionId, SIMILARITY_TOP_K, countries);
+    const candidates = await this.similarJobs(
+      userId,
+      resume,
+      SIMILARITY_TOP_K,
+      countries,
+    );
     this.logger.log(`Prefilter: ${candidates.length} candidates by cosine similarity`);
 
     // Role eligibility before scoring — similarity ranks, it never admits.
@@ -1759,8 +1764,16 @@ export class MatchingService {
     return prefs?.countries ?? [];
   }
 
+  /**
+   * generateForUser's candidates: the `limit` most similar active jobs that do NOT already have a
+   * binding decision for this user and resume version (B18b). The exclusion is in WHERE, so it
+   * applies before ORDER BY and LIMIT: decided jobs never take a candidate slot or reach the LLM.
+   * The version and revision come from the run's one ResumeContext, the same revision the
+   * write-time guard checks; the guard still protects every write.
+   */
   private async similarJobs(
-    resumeVersionId: string,
+    userId: string,
+    resume: ResumeContext,
     limit: number,
     countries: string[] = [],
   ): Promise<{ id: string; title: string; description: string; similarity: number }[]> {
@@ -1769,8 +1782,13 @@ export class MatchingService {
              1 - (je.vector <=> re.vector) AS similarity
       FROM job_embeddings je
       JOIN jobs j ON j.id = je."jobId" AND j.status = 'ACTIVE'
-      CROSS JOIN (SELECT vector FROM resume_embeddings WHERE "resumeVersionId" = ${resumeVersionId}) re
+      CROSS JOIN (SELECT vector FROM resume_embeddings WHERE "resumeVersionId" = ${resume.resumeVersionId}) re
       WHERE ${countrySql(countries)}
+        AND NOT ${bindingDecisionExists({
+          userId,
+          resumeVersionId: resume.resumeVersionId,
+          profileRevision: resume.profileRevision,
+        })}
       ORDER BY je.vector <=> re.vector
       LIMIT ${limit}
     `;
