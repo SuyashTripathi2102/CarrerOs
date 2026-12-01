@@ -1,7 +1,9 @@
 import { NotificationType, Prisma, PrismaClient } from '@prisma/client';
 import {
+  isStale,
   parseDelivery,
   queued,
+  type DeliveryRead,
   type DeliveryState,
   type DeliveryStatus,
 } from './alert-delivery';
@@ -48,12 +50,29 @@ const MAY_HAVE_REACHED: readonly DeliveryStatus[] = [
   'SENDING',
 ];
 
+/** D2: a correction not sent within this long after it was created ends FAILED `expired`. */
+export const CORRECTION_WINDOW_MS = 48 * 3_600_000;
+
 /**
- * Test seam: runs inside the transaction, after the correction and its coverage are written.
- * Never set in production. Tests use it to force a failure there (K1, K20).
+ * Test seams. Never set in production. Each runs at one named point, so a test can force a
+ * failure there or hold that point open.
+ *   afterWrite      S1: inside the decision transaction, after the correction and its
+ *                   coverage are written (K1, K20).
+ *   afterClaimRead  S2: inside the send pass's transaction, under the per-alert lock, after
+ *                   the correction, the match and the covered alert rows are read (K22, K30).
+ *   beforeRelease   S2: between a FAILED write and the coverage release, in the same
+ *                   transaction: before the send (5.2) or after it (the outcome write) (K7).
+ *   beforeSend      S2: after the claim commits SENDING, before the Telegram call (K7, K23).
+ *   beforeOutcome   S2: after the Telegram call, before the outcome write (K7).
+ *   inOutcomeWrite  S2: inside each attempt of the outcome write, under the lock (K7).
  */
 export const correctionTestHooks: {
   afterWrite?: (correctionId: string) => Promise<void>;
+  afterClaimRead?: (correctionId: string) => Promise<void>;
+  beforeRelease?: (correctionId: string) => Promise<void>;
+  beforeSend?: (correctionId: string) => Promise<void>;
+  beforeOutcome?: (correctionId: string) => Promise<void>;
+  inOutcomeWrite?: (correctionId: string) => Promise<void>;
 } = {};
 
 export interface CorrectionInput {
@@ -137,6 +156,134 @@ export async function recordCorrectionIfOwed(
   if (correctionTestHooks.afterWrite)
     await correctionTestHooks.afterWrite(correction.id);
   return correction.id;
+}
+
+/*
+ * Slice S2: sending (design revision 7.1, approved 27 Nov 2026, 5.2). The send pass itself is
+ * NotificationsService.sendDueCorrections(); the decision it applies is here, with no database
+ * access, so each row of 5.2's table can be tested on its own.
+ */
+
+export type CorrectionWording = 'plain' | 'if-you-saw';
+
+/** What a covered alert row's delivery record means for the send pass. */
+export type CoveredRowKind =
+  /** SENT, or a row from before delivery records existed (it reads as SENT). */
+  | 'arrived'
+  /** UNKNOWN, or a record that cannot be read (S1 review: an unreadable record is UNKNOWN). */
+  | 'maybe'
+  /** SENDING for less than 5 minutes: its send may still be in flight. */
+  | 'in-flight'
+  /** SENDING for more than 5 minutes: a dead send, to be marked UNKNOWN (A1). */
+  | 'dead'
+  /** QUEUED, RETRY or FAILED: it never arrived. */
+  | 'never-arrived';
+
+export function classifyCoveredRow(
+  read: DeliveryRead,
+  now: Date,
+): CoveredRowKind {
+  if (!read.ok) return 'maybe';
+  switch (read.state.status) {
+    case 'SENT':
+      return 'arrived';
+    case 'UNKNOWN':
+      return 'maybe';
+    case 'SENDING':
+      return isStale(read.state, now) ? 'dead' : 'in-flight';
+    case 'QUEUED':
+    case 'RETRY':
+    case 'FAILED':
+      return 'never-arrived';
+  }
+}
+
+/** The verdicts a correction can be sent for: anything but APPLY that the text can name. */
+const CORRECTABLE_VERDICTS: readonly string[] = [
+  'CONSIDER',
+  'SKIP',
+  'NEEDS_REVIEW',
+];
+
+export interface CorrectionFacts {
+  /** The match's current verdict; undefined when the match row no longer exists. */
+  verdict: string | null | undefined;
+  /** Every alert row this correction covers. */
+  rows: { alertRowId: string; kind: CoveredRowKind }[];
+  /** When the correction was created (the 48 h window counts from here). */
+  createdAt: Date;
+  now: Date;
+  /** The user has an application for the job past SAVED (C6). */
+  actedOn: boolean;
+  /** Telegram is configured (A4). */
+  configured: boolean;
+  /** Why sending is held (a configuration refusal), or null. */
+  held: string | null;
+}
+
+export type CorrectionOutcome =
+  /** FAILED with this reason; every coverage row of the correction is released. */
+  | { kind: 'fail'; reason: string }
+  /** Nothing is written to the correction. */
+  | { kind: 'wait'; reason: string }
+  /** Recorded SENT in-app (no channel), or claimed and sent. */
+  | { kind: 'in-app' | 'send'; wording: CorrectionWording };
+
+export interface CorrectionPlan {
+  /** Covered alert rows to mark UNKNOWN first (A1). If one of those writes fails, wait. */
+  settle: string[];
+  /** Covered alert rows whose coverage is released first: they never arrived. */
+  release: string[];
+  outcome: CorrectionOutcome;
+}
+
+/**
+ * 5.2's checks, in the design's order; the first that applies decides. The plan assumes each
+ * settlement in `settle` succeeds; the caller waits instead if one does not.
+ */
+export function planCorrection(f: CorrectionFacts): CorrectionPlan {
+  const only = (outcome: CorrectionOutcome): CorrectionPlan => ({
+    settle: [],
+    release: [],
+    outcome,
+  });
+  if (f.verdict === undefined)
+    return only({ kind: 'fail', reason: 'match no longer exists' });
+  if (f.verdict === 'APPLY')
+    return only({ kind: 'fail', reason: 'superseded: APPLY again' });
+  // A8: no code writes a null verdict. An unrecognised one is treated the same way: the
+  // correction never sends a message it cannot word truthfully.
+  if (f.verdict === null || !CORRECTABLE_VERDICTS.includes(f.verdict))
+    return only({ kind: 'fail', reason: 'match has no verdict' });
+  if (f.rows.some((r) => r.kind === 'in-flight'))
+    return only({
+      kind: 'wait',
+      reason: 'a covered alert is still being sent',
+    });
+
+  const ids = (kind: CoveredRowKind) =>
+    f.rows.filter((r) => r.kind === kind).map((r) => r.alertRowId);
+  const settle = ids('dead');
+  const release = ids('never-arrived');
+  const left = f.rows.filter((r) => r.kind !== 'never-arrived');
+  const then = (outcome: CorrectionOutcome): CorrectionPlan => ({
+    settle,
+    release,
+    outcome,
+  });
+
+  if (left.length === 0)
+    return then({ kind: 'fail', reason: 'alert never arrived' });
+  if (f.now.getTime() - f.createdAt.getTime() > CORRECTION_WINDOW_MS)
+    return then({ kind: 'fail', reason: 'expired' });
+  if (f.actedOn) return then({ kind: 'fail', reason: 'already acted on' });
+  if (f.configured && f.held)
+    return then({ kind: 'wait', reason: `sending is held: ${f.held}` });
+  // A dead send counts as UNKNOWN once settled.
+  const wording: CorrectionWording = left.some((r) => r.kind === 'arrived')
+    ? 'plain'
+    : 'if-you-saw';
+  return then({ kind: f.configured ? 'send' : 'in-app', wording });
 }
 
 /**

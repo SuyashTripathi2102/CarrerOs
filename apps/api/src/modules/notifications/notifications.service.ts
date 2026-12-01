@@ -23,6 +23,13 @@ import {
   type DeliveryState,
   type SendOutcome,
 } from './alert-delivery';
+import {
+  CORRECTION_KIND,
+  classifyCoveredRow,
+  correctionTestHooks,
+  planCorrection,
+  type CorrectionWording,
+} from './alert-corrections';
 import { lockAlert } from './alert-lock';
 import { InlineButton, TelegramChannel, TelegramSendError } from './channels';
 import { publicDashboardUrl } from './dashboard-url';
@@ -39,6 +46,7 @@ const RETRY_BATCH = 20; // sends per retry pass, oldest due first
 const SETTLE_BATCH = 50; // records that need no send (arrived, or a dead send), settled per pass
 const RECORD_TRIES = 3; // writing a send's outcome is retried this often before giving up
 const MALFORMED_SHOWN = 5; // malformed records named in one retry-pass warning
+const CORRECTION_BATCH = 20; // corrections judged per pass, and stale ones settled per pass (Option 2)
 /** Exactly the form toISOString() writes, so these times compare as text in SQL. */
 const ISO_TIME_SQL =
   '^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9][.][0-9]{3}Z$';
@@ -64,6 +72,22 @@ type OpenAlert = {
   /** On malformed rows: how many malformed records the window holds. */
   malformedTotal?: bigint | number | null;
 };
+
+/** A correction row, as the correction pass reads it (Option 2, S2). */
+type OpenCorrection = {
+  bucket: 'due' | 'stale' | 'malformed';
+  rowId: string;
+  payload: unknown;
+  malformedTotal: bigint | number | null;
+};
+
+/** What the correction pass's transaction decided for one correction. */
+type CorrectionClaim =
+  | { kind: 'skip'; reason: string }
+  | { kind: 'wait'; reason: string }
+  | { kind: 'failed'; reason: string }
+  | { kind: 'in-app' }
+  | { kind: 'send'; text: string; state: DeliveryState };
 
 @Injectable()
 export class NotificationsService {
@@ -514,6 +538,473 @@ export class NotificationsService {
   }
 
   /**
+   * Option 2, slice S2 (design revision 7.1, 5.2): sends the corrections S1 records. Runs
+   * right after retryUndelivered(), ahead of the AI-budget check: it makes no AI call.
+   *
+   * One bounded query reads correction rows in three parts:
+   *   - due: QUEUED and due RETRY records, whatever their age (A3), oldest due first, at most
+   *     CORRECTION_BATCH. Each is judged under its per-alert lock by planCorrection() (5.2's
+   *     table), then claimed and sent, ended FAILED, or left exactly as it was (a wait);
+   *   - stale: SENDING records older than a live attempt could be (A2). Marked UNKNOWN,
+   *     never re-sent, coverage kept;
+   *   - malformed: at most MALFORMED_SHOWN, for one warning. Never sent, never written. A
+   *     correction with no delivery record at all is malformed too: every correction is
+   *     created with one. (An alert without one is a legacy row, which is why
+   *     retryUndelivered() leaves those out.)
+   * The well-formedness test repeats the one in retryUndelivered()'s query rather than
+   * sharing it, because that query is not to be modified (revision 7.1, 5.2). It agrees with
+   * parseDelivery(), which has the final word: an optional field (nextAttemptAt, lastError,
+   * channel) is either absent or of its type, so an explicit JSON null is malformed in both.
+   * No writer stores a null: every state leaves an unset field out.
+   *
+   * createdAt is a timestamp without a zone that holds UTC (Prisma writes it), so to_char()
+   * prints it as stored, whatever the session's time zone. Converting it with AT TIME ZONE
+   * would make the text depend on the session's zone.
+   *
+   * `clock` is read at each step, as `new Date()` is on the alert path; tests move it.
+   * Returns how many corrections Telegram took.
+   */
+  async sendDueCorrections(
+    clock: () => Date = () => new Date(),
+  ): Promise<number> {
+    const now = clock();
+    const nowIso = now.toISOString();
+    const staleIso = new Date(now.getTime() - STALE_SENDING_MS).toISOString();
+    const rows = await this.prisma.$queryRaw<OpenCorrection[]>`
+      WITH c AS MATERIALIZED (
+        SELECT n.id, n.payload->'delivery' AS d,
+               to_char(n."createdAt", 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_iso
+        FROM notifications n
+        WHERE n.payload->>'kind' = ${CORRECTION_KIND}
+      ),
+      w AS MATERIALIZED (
+        SELECT c.*,
+               COALESCE(
+                 jsonb_typeof(c.d) = 'object'
+                 AND jsonb_typeof(c.d->'status') = 'string'
+                 AND c.d->>'status' IN ('QUEUED', 'SENDING', 'SENT', 'RETRY', 'FAILED', 'UNKNOWN')
+                 AND jsonb_typeof(c.d->'version') = 'number'
+                 AND c.d->>'version' ~ '^[1-9][0-9]{0,14}$'
+                 AND jsonb_typeof(c.d->'attempts') = 'number'
+                 AND c.d->>'attempts' ~ '^(0|[1-9][0-9]{0,14})$'
+                 AND jsonb_typeof(c.d->'updatedAt') = 'string'
+                 AND c.d->>'updatedAt' ~ ${ISO_TIME_SQL}
+                 AND pg_input_is_valid(c.d->>'updatedAt', 'timestamptz')
+                 AND (c.d->'nextAttemptAt' IS NULL
+                      OR (jsonb_typeof(c.d->'nextAttemptAt') = 'string'
+                          AND c.d->>'nextAttemptAt' ~ ${ISO_TIME_SQL}
+                          AND pg_input_is_valid(c.d->>'nextAttemptAt', 'timestamptz')))
+                 AND (c.d->'lastError' IS NULL OR jsonb_typeof(c.d->'lastError') = 'string')
+                 AND (c.d->'channel' IS NULL
+                      OR (jsonb_typeof(c.d->'channel') = 'string'
+                          AND c.d->>'channel' IN ('telegram', 'in-app'))),
+                 false) AS well_formed
+        FROM c
+      ),
+      picked AS (
+        (SELECT 'due' AS bucket, id, NULL::bigint AS "malformedTotal"
+         FROM w
+         WHERE well_formed AND d->>'status' IN ('QUEUED', 'RETRY')
+           AND COALESCE(d->>'nextAttemptAt', created_iso) COLLATE "C" <= ${nowIso}
+         ORDER BY COALESCE(d->>'nextAttemptAt', created_iso) COLLATE "C", id
+         LIMIT ${CORRECTION_BATCH})
+        UNION ALL
+        (SELECT 'stale', id, NULL
+         FROM w
+         WHERE well_formed AND d->>'status' = 'SENDING'
+           AND d->>'updatedAt' COLLATE "C" < ${staleIso}
+         ORDER BY d->>'updatedAt' COLLATE "C", id
+         LIMIT ${CORRECTION_BATCH})
+        UNION ALL
+        (SELECT 'malformed', id, count(*) OVER ()
+         FROM w
+         WHERE NOT well_formed
+         ORDER BY created_iso COLLATE "C", id
+         LIMIT ${MALFORMED_SHOWN})
+      )
+      SELECT p.bucket, n.id AS "rowId", n.payload, p."malformedTotal"
+      FROM picked p
+      JOIN notifications n ON n.id = p.id`;
+
+    const stale: { rowId: string; matchId: string }[] = [];
+    const due: { rowId: string; matchId: string; version: number }[] = [];
+    const malformed: string[] = [];
+    let malformedTotal = 0;
+    for (const row of rows) {
+      const read = parseDelivery(row.payload);
+      const matchId = correctsMatchIdOf(row.payload);
+      // parseDelivery() reads a row with no delivery record as a legacy alert (SENT). A
+      // correction is always created with one, so for a correction that row is malformed.
+      if (!read.ok || read.legacy || !matchId) {
+        const problem = !read.ok
+          ? read.problem
+          : read.legacy
+            ? 'no delivery record'
+            : 'no correctsMatchId';
+        malformed.push(`notification ${row.rowId}: ${problem}`);
+        malformedTotal = Math.max(
+          malformedTotal,
+          Number(row.malformedTotal ?? 0),
+        );
+      } else if (row.bucket === 'stale') {
+        stale.push({ rowId: row.rowId, matchId });
+      } else if (row.bucket === 'due') {
+        due.push({ rowId: row.rowId, matchId, version: read.state.version });
+      } else {
+        this.logger.error(
+          `alert correction ${row.rowId}: read as malformed by the query and as well-formed by parseDelivery; left alone`,
+        );
+      }
+    }
+    if (malformed.length > 0)
+      this.logger.warn(
+        `alert corrections: ${Math.max(malformedTotal, malformed.length)} malformed correction record(s), held and never sent: ` +
+          malformed.join('; ') +
+          (malformedTotal > MALFORMED_SHOWN ? '; …' : ''),
+      );
+
+    for (const s of stale) {
+      try {
+        await this.settleStaleCorrection(s.rowId, s.matchId, clock);
+      } catch (err) {
+        this.logger.error(
+          `alert correction ${s.rowId}: settling a stale send failed (${err instanceof Error ? err.message : err})`,
+        );
+      }
+    }
+    let sent = 0;
+    for (const d of due) {
+      try {
+        if (await this.sendCorrection(d.rowId, d.matchId, d.version, clock))
+          sent++;
+      } catch (err) {
+        this.logger.error(
+          `alert correction ${d.rowId} (match ${d.matchId}): ${err instanceof Error ? err.message : err}`,
+        );
+      }
+    }
+    if (due.length > 0)
+      this.logger.log(`alert corrections: ${sent} of ${due.length} due sent`);
+    return sent;
+  }
+
+  /**
+   * One due correction (5.2). Under the per-alert lock, in one transaction: re-read it, read
+   * the match, the covered alert rows and the application, and apply planCorrection(). Then,
+   * outside every lock, send it, and write the outcome under the lock again (A6).
+   */
+  private async sendCorrection(
+    rowId: string,
+    matchId: string,
+    selectedVersion: number,
+    clock: () => Date,
+  ): Promise<boolean> {
+    const configured = this.telegram.isConfigured();
+    const held = configured ? this.telegram.heldReason() : null;
+
+    const claim = await this.prisma.$transaction(
+      async (tx): Promise<CorrectionClaim> => {
+        await this.lockAlert(tx, matchId);
+        const now = clock();
+        const row = await tx.notification.findUnique({
+          where: { id: rowId },
+          select: { userId: true, payload: true, createdAt: true },
+        });
+        const read = row ? parseDelivery(row.payload) : null;
+        if (
+          !row ||
+          !read?.ok ||
+          read.state.version !== selectedVersion ||
+          !isDue(read.state, now)
+        )
+          return {
+            kind: 'skip',
+            reason: 'its record changed after it was selected',
+          };
+        const state = read.state;
+
+        const match = await tx.jobMatch.findUnique({
+          where: { id: matchId },
+          select: {
+            verdict: true,
+            verdictCode: true,
+            verdictReason: true,
+            jobId: true,
+            job: {
+              select: { title: true, company: { select: { name: true } } },
+            },
+          },
+        });
+        const covered = (
+          await tx.alertCorrectionCoverage.findMany({
+            where: { messageRowId: rowId },
+            orderBy: { alertRowId: 'asc' },
+            select: { alertRowId: true, alert: { select: { payload: true } } },
+          })
+        ).map((c) => ({
+          alertRowId: c.alertRowId,
+          payload: c.alert.payload,
+          read: parseDelivery(c.alert.payload),
+        }));
+        const actedOn = match
+          ? await this.alreadyActedOn(row.userId, match.jobId, tx)
+          : false;
+        if (correctionTestHooks.afterClaimRead)
+          await correctionTestHooks.afterClaimRead(rowId);
+
+        const plan = planCorrection({
+          verdict: match ? match.verdict : undefined,
+          rows: covered.map((c) => ({
+            alertRowId: c.alertRowId,
+            kind: classifyCoveredRow(c.read, now),
+          })),
+          createdAt: row.createdAt,
+          now,
+          actedOn,
+          configured,
+          held,
+        });
+
+        // A1: a dead alert send becomes UNKNOWN, as settle() does it. If the send recorded
+        // its own outcome meanwhile, that outcome stands and the next pass judges it.
+        for (const c of covered) {
+          if (!plan.settle.includes(c.alertRowId) || !c.read.ok) continue;
+          const settled = await this.writeIfVersion(
+            tx,
+            c.alertRowId,
+            c.read.state.version,
+            withDelivery(c.payload, abandoned(c.read.state, now)),
+          );
+          if (!settled)
+            return {
+              kind: 'wait',
+              reason: `covered alert ${c.alertRowId} recorded its outcome meanwhile`,
+            };
+          this.logger.warn(
+            `alert row ${c.alertRowId} (match ${matchId}): an interrupted send was found; marked UNKNOWN, not re-sent`,
+          );
+        }
+        if (plan.release.length > 0)
+          await tx.alertCorrectionCoverage.deleteMany({
+            where: { messageRowId: rowId, alertRowId: { in: plan.release } },
+          });
+
+        const outcome = plan.outcome;
+        if (outcome.kind === 'wait')
+          return { kind: 'wait', reason: outcome.reason };
+        if (outcome.kind === 'fail') {
+          const failed = await this.writeIfVersion(
+            tx,
+            rowId,
+            state.version,
+            withDelivery(row.payload, failedUnsent(state, now, outcome.reason)),
+          );
+          if (!failed)
+            return {
+              kind: 'skip',
+              reason: 'its record changed while it was judged',
+            };
+          if (correctionTestHooks.beforeRelease)
+            await correctionTestHooks.beforeRelease(rowId);
+          await tx.alertCorrectionCoverage.deleteMany({
+            where: { messageRowId: rowId },
+          });
+          return { kind: 'failed', reason: outcome.reason };
+        }
+
+        // Fresh content: the match as it is now, never createdFor.
+        if (!match?.verdict)
+          return { kind: 'skip', reason: 'the match has no verdict' }; // planCorrection failed it already
+        const text = correctionText({
+          wording: outcome.wording,
+          verdict: match.verdict,
+          reason: match.verdictReason,
+          title: match.job.title,
+          company: match.job.company.name,
+          detailsUrl: this.dashboardUrl
+            ? `${this.dashboardUrl}/jobs/${match.jobId}`
+            : null,
+        });
+        const sent = {
+          verdict: match.verdict,
+          code: match.verdictCode,
+          reason: match.verdictReason,
+          wording: outcome.wording,
+        };
+        const next =
+          outcome.kind === 'in-app'
+            ? inAppOnly(state, now)
+            : startSending(state, now);
+        const claimed = await this.writeIfVersion(
+          tx,
+          rowId,
+          state.version,
+          withDelivery({ ...(row.payload as object), sent, text }, next),
+        );
+        if (!claimed)
+          return {
+            kind: 'skip',
+            reason: 'its record changed while it was judged',
+          };
+        return outcome.kind === 'in-app'
+          ? { kind: 'in-app' }
+          : { kind: 'send', text, state: next };
+      },
+    );
+
+    if (claim.kind === 'skip' || claim.kind === 'wait') {
+      this.logger.log(
+        `alert correction ${rowId} (match ${matchId}) not sent now: ${claim.reason}`,
+      );
+      return false;
+    }
+    if (claim.kind === 'failed') {
+      this.logger.log(
+        `alert correction ${rowId} (match ${matchId}) ended FAILED (${claim.reason}); its coverage is released`,
+      );
+      return false;
+    }
+    if (claim.kind === 'in-app') {
+      this.logger.log(
+        `[alert correction] (telegram not configured) recorded in-app for match ${matchId}`,
+      );
+      return false;
+    }
+
+    if (correctionTestHooks.beforeSend)
+      await correctionTestHooks.beforeSend(rowId);
+    let outcome: SendOutcome;
+    try {
+      await this.telegram.send(claim.text);
+      outcome = { ok: true };
+    } catch (err) {
+      outcome = sendFailureOf(err);
+    }
+    if (correctionTestHooks.beforeOutcome)
+      await correctionTestHooks.beforeOutcome(rowId);
+    const next = afterSend(claim.state, outcome, clock());
+    await this.recordCorrectionOutcome(
+      rowId,
+      matchId,
+      claim.state.version,
+      next,
+    );
+    if (!outcome.ok) {
+      const when =
+        next.status === 'RETRY' ? `; next try after ${next.nextAttemptAt}` : '';
+      this.logger.error(
+        `telegram delivery for alert correction ${rowId} (match ${matchId}): ${outcome.error} -> ${next.status}${when}`,
+      );
+    }
+    return outcome.ok;
+  }
+
+  /**
+   * A2: a correction left SENDING longer than any live attempt is marked UNKNOWN, under its
+   * per-alert lock, with a version compare-and-set. It is never re-sent and keeps its
+   * coverage. If its outcome was recorded meanwhile, that outcome is kept.
+   */
+  private async settleStaleCorrection(
+    rowId: string,
+    matchId: string,
+    clock: () => Date,
+  ): Promise<void> {
+    await this.prisma.$transaction(async (tx) => {
+      await this.lockAlert(tx, matchId);
+      const now = clock();
+      const row = await tx.notification.findUnique({
+        where: { id: rowId },
+        select: { payload: true },
+      });
+      const read = row ? parseDelivery(row.payload) : null;
+      if (!row || !read?.ok || !isStale(read.state, now)) return;
+      const written = await this.writeIfVersion(
+        tx,
+        rowId,
+        read.state.version,
+        withDelivery(row.payload, abandoned(read.state, now)),
+      );
+      if (written)
+        this.logger.warn(
+          `alert correction ${rowId} (match ${matchId}): an interrupted send was found; marked UNKNOWN, not re-sent`,
+        );
+    });
+  }
+
+  /**
+   * A6: a correction's send outcome, written under the per-alert lock, only over the SENDING
+   * record that send claimed. The one exception is a late SENT over UNKNOWN, as in record():
+   * it is only ever more accurate, and SENT and UNKNOWN both keep the coverage. A FAILED
+   * outcome releases the coverage in the same transaction (C7). Tried RECORD_TRIES times;
+   * if it never succeeds the record stays SENDING, is later marked UNKNOWN (A2), and is
+   * never re-sent. Never throws.
+   */
+  private async recordCorrectionOutcome(
+    rowId: string,
+    matchId: string,
+    claimedVersion: number,
+    next: DeliveryState,
+  ): Promise<void> {
+    for (let attempt = 1; attempt <= RECORD_TRIES; attempt++) {
+      try {
+        const done = await this.prisma.$transaction(async (tx) => {
+          await this.lockAlert(tx, matchId);
+          if (correctionTestHooks.inOutcomeWrite)
+            await correctionTestHooks.inOutcomeWrite(rowId);
+          const row = await tx.notification.findUnique({
+            where: { id: rowId },
+            select: { payload: true },
+          });
+          const read = row ? parseDelivery(row.payload) : null;
+          const current = read?.ok ? read.state : null;
+          const ours =
+            current &&
+            (current.version === claimedVersion ||
+              (next.status === 'SENT' && current.status === 'UNKNOWN'));
+          if (!row || !current || !ours) {
+            this.logger.warn(
+              `alert correction ${rowId} changed under a send` +
+                (read && !read.ok
+                  ? ` and is malformed (${read.problem})`
+                  : '') +
+                `; its outcome ${next.status} is not written`,
+            );
+            return true;
+          }
+          const written = await this.writeIfVersion(
+            tx,
+            rowId,
+            current.version,
+            withDelivery(row.payload, {
+              ...next,
+              version: current.version + 1,
+            }),
+          );
+          if (!written) return false; // the record moved: read it again
+          if (next.status === 'FAILED') {
+            if (correctionTestHooks.beforeRelease)
+              await correctionTestHooks.beforeRelease(rowId);
+            await tx.alertCorrectionCoverage.deleteMany({
+              where: { messageRowId: rowId },
+            });
+          }
+          return true;
+        });
+        if (done) return;
+      } catch (err) {
+        if (attempt === RECORD_TRIES) {
+          this.logger.error(
+            `alert correction ${rowId}: outcome ${next.status} not written (${err instanceof Error ? err.message : err}); ` +
+              'it stays SENDING and will be marked UNKNOWN, so it is not re-sent',
+          );
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 200 * attempt));
+      }
+    }
+  }
+
+  /**
    * Marks a match notified once its alert arrived. Wraps the NORMALIZED
    * modules, never the raw column: on a re-notify the column is already an
    * envelope, and wrapping it again would bury the modules a level deeper on
@@ -570,8 +1061,12 @@ export class NotificationsService {
    * Has the user already acted on this job? SAVED is a bookmark, not an action,
    * so it does not suppress a nudge — every later status does.
    */
-  private async alreadyActedOn(userId: string, jobId: string): Promise<boolean> {
-    const application = await this.prisma.application.findUnique({
+  private async alreadyActedOn(
+    userId: string,
+    jobId: string,
+    db: Pick<Prisma.TransactionClient, 'application'> = this.prisma,
+  ): Promise<boolean> {
+    const application = await db.application.findUnique({
       where: { userId_jobId: { userId, jobId } },
       select: { status: true },
     });
@@ -1009,6 +1504,132 @@ function escapeHtml(s: string): string {
 
 function truncate(s: string, max: number): string {
   return s.length <= max ? s : `${s.slice(0, max - 1).trimEnd()}…`;
+}
+
+/** The match a correction row corrects, or null if the row does not say. */
+function correctsMatchIdOf(payload: unknown): string | null {
+  const id =
+    payload && typeof payload === 'object'
+      ? (payload as { correctsMatchId?: unknown }).correctsMatchId
+      : undefined;
+  return typeof id === 'string' && id !== '' ? id : null;
+}
+
+/** A correction that ends before any send (5.2): FAILED with its reason, attempts unchanged. */
+function failedUnsent(
+  state: DeliveryState,
+  now: Date,
+  reason: string,
+): DeliveryState {
+  return {
+    status: 'FAILED',
+    attempts: state.attempts,
+    version: state.version + 1,
+    updatedAt: now.toISOString(),
+    lastError: reason,
+    ...(state.channel ? { channel: state.channel } : {}),
+  };
+}
+
+/** A failed send, as the channel reported it (the same mapping deliver() makes inline). */
+function sendFailureOf(err: unknown): SendOutcome {
+  return err instanceof TelegramSendError
+    ? {
+        ok: false,
+        failure: err.failure,
+        error: err.message,
+        retryAfterSec: err.retryAfterSec,
+      }
+    : {
+        ok: false,
+        failure: 'ambiguous',
+        error: err instanceof Error ? err.message : String(err),
+      };
+}
+
+/** The labels the alert card uses for these verdicts (decision.ts). */
+const CORRECTION_LABELS: Record<string, string> = {
+  CONSIDER: '🤔 CONSIDER',
+  SKIP: '❌ SKIP',
+  NEEDS_REVIEW: '🔎 NEEDS REVIEW',
+};
+/** Telegram's limit is 4096 characters; the cap leaves room, measured on the escaped text. */
+export const CORRECTION_TEXT_MAX = 4000;
+const CORRECTION_NAME_MAX = 300;
+
+/**
+ * The text of a correction (revision 7.1, 5.2; both texts approved 27 Nov). Built at claim
+ * time from the match as it is then. Every dynamic value is HTML-escaped. The reasons are the
+ * lines of the current verdictReason, added whole while the escaped message fits; a line that
+ * does not fit is cut at a sentence boundary before it is escaped, then measured again, so an
+ * escape sequence or a tag is never cut. The text is never longer than CORRECTION_TEXT_MAX.
+ */
+export function correctionText(c: {
+  wording: CorrectionWording;
+  verdict: string;
+  reason: string | null;
+  title: string;
+  company: string;
+  /** `${DASHBOARD_URL}/jobs/<jobId>`, or null when DASHBOARD_URL is not set. */
+  detailsUrl: string | null;
+}): string {
+  const max = CORRECTION_TEXT_MAX;
+  const label = CORRECTION_LABELS[c.verdict] ?? escapeHtml(c.verdict);
+  const head = [
+    c.wording === 'plain'
+      ? '⚠️ <b>Update: no longer an APPLY</b>'
+      : '⚠️ <b>Update on an earlier alert</b>',
+    '',
+    `<b>${escapeHtml(truncate(c.title, CORRECTION_NAME_MAX))}</b>`,
+    escapeHtml(truncate(c.company, CORRECTION_NAME_MAX)),
+    '',
+    ...(c.wording === 'plain'
+      ? [
+          `We sent you this job as ✅ APPLY. It has been checked again and is now <b>${label}</b>.`,
+        ]
+      : [
+          'If you saw our earlier alert telling you to apply for this job: it no longer holds.',
+          `It has been checked again and is now <b>${label}</b>.`,
+        ]),
+  ];
+  // The head always fits: the title and company are cut before escaping, so even fully
+  // escaped they leave room (a unit test checks the worst case). The Details line is left
+  // out when it does not fit beside the head; the reasons get what room is left after both.
+  const details = c.detailsUrl
+    ? ['', `Details: ${escapeHtml(c.detailsUrl)}`]
+    : [];
+  const tail = [...head, ...details].join('\n').length <= max ? details : [];
+  const build = (bullets: string[]) =>
+    [
+      ...head,
+      ...(bullets.length > 0 ? ['', '<b>Why:</b>', ...bullets] : []),
+      ...tail,
+    ].join('\n');
+
+  const bullets: string[] = [];
+  const lines = (c.reason ?? '')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (const line of lines) {
+    const whole = `• ${escapeHtml(line)}`;
+    if (build([...bullets, whole]).length <= max) {
+      bullets.push(whole);
+      continue;
+    }
+    let room = max - build([...bullets, '• ']).length;
+    while (room > 0) {
+      const cut = `• ${escapeHtml(truncateAtSentence(line, room).text)}`;
+      const over = build([...bullets, cut]).length - max;
+      if (over <= 0) {
+        bullets.push(cut);
+        break;
+      }
+      room -= over;
+    }
+    break;
+  }
+  return build(bullets);
 }
 
 /**

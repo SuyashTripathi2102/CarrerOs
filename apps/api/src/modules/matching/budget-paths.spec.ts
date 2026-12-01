@@ -19,7 +19,7 @@ const ENV_KEYS = [
 ];
 
 function build(spentUsd: number) {
-  const calls = { userQueries: 0, jobQueries: 0, retries: 0 };
+  const calls = { userQueries: 0, jobQueries: 0, retries: 0, corrections: 0 };
   const prisma = {
     user: {
       findMany: () => {
@@ -40,6 +40,10 @@ function build(spentUsd: number) {
   const notifications = {
     retryUndelivered: () => {
       calls.retries++;
+      return Promise.resolve(0);
+    },
+    sendDueCorrections: () => {
+      calls.corrections++;
       return Promise.resolve(0);
     },
   };
@@ -109,6 +113,18 @@ describe('daily AI budget on every automatic path', () => {
     await service.reconcileAll(100);
 
     expect(calls.retries).toBe(1);
+  });
+
+  it('K31: alert corrections still run when the post-credit budget is 0, because they cost no AI call', async () => {
+    process.env.AI_CREDIT_EXPIRES_AT = '2020-01-01';
+    process.env.AI_DAILY_BUDGET_AFTER_CREDIT_USD = '0';
+    const { service, calls } = build(0);
+
+    const res = await service.reconcileAll(100);
+
+    expect(res.skipped).toBeDefined(); // the evaluation itself stopped at the budget
+    expect(calls.userQueries).toBe(0);
+    expect(calls.corrections).toBe(1);
   });
 
   it('resume activation does not start a re-score once the budget is spent', async () => {

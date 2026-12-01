@@ -66,6 +66,7 @@ describeDb(
           return Promise.resolve(true);
         },
         retryUndelivered: () => Promise.resolve(),
+        sendDueCorrections: () => Promise.resolve(0),
       };
       return new MatchingService(
         db as never,

@@ -510,6 +510,12 @@ export class MatchingService {
       .catch((err: unknown) =>
         this.logger.warn(`alert retry skipped: ${String(err)}`),
       );
+    // Corrections of alerted APPLYs (Option 2) make no AI call either.
+    await this.notifications
+      .sendDueCorrections()
+      .catch((err: unknown) =>
+        this.logger.warn(`alert corrections skipped: ${String(err)}`),
+      );
 
     // Checked BEFORE any candidate work: the point is to spend nothing once the
     // ceiling is hit, not to notice afterwards.

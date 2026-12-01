@@ -19,12 +19,18 @@ import { CLASSIFIER_VERSION } from '../src/modules/matching/job-classifier.servi
 
 export const DB_URL = process.env.BRIEF_INT_DATABASE_URL;
 
-/** A client on its own connection pool, refused unless the database is the marked throwaway. */
-export async function openDb(): Promise<PrismaClient> {
+/**
+ * A client on its own connection pool, refused unless the database is the marked throwaway.
+ * `timeZone`, when given, is every session's time zone (through Prisma's `options` parameter).
+ */
+export async function openDb(timeZone?: string): Promise<PrismaClient> {
   // Fail closed BEFORE constructing a client: with no datasourceUrl, Prisma uses DATABASE_URL.
   if (!DB_URL || DB_URL.trim() === '')
     throw new Error('refusing to run: BRIEF_INT_DATABASE_URL is not set');
-  const db = new PrismaClient({ datasourceUrl: DB_URL });
+  const options = timeZone
+    ? `${DB_URL.includes('?') ? '&' : '?'}options=${encodeURIComponent(`-c TimeZone=${timeZone}`)}`
+    : '';
+  const db = new PrismaClient({ datasourceUrl: DB_URL + options });
   const [{ marker }] = await db.$queryRaw<{ marker: string | null }[]>`
     SELECT current_setting('careeros.throwaway', true) AS marker`;
   if (marker !== 'brief') {
@@ -239,6 +245,7 @@ export function services(db: PrismaClient, llm: unknown) {
       return Promise.resolve(true);
     },
     retryUndelivered: () => Promise.resolve(),
+    sendDueCorrections: () => Promise.resolve(0),
   };
   const matching = new MatchingService(
     db as never,
