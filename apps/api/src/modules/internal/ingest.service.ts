@@ -508,6 +508,9 @@ export class IngestService implements OnModuleInit {
    * 404, a 429, a network error), or whose sync call was refused, as a FAILED crawl run. Without it
    * the failure left no trace: the worker's job was retried, then removed, and the dashboard counted
    * zero failed crawls (24 Nov 2026: 451 companies on one tick).
+   *
+   * Like a sync that fails here, it applies the failure backoff (FAILURE_BACKOFF_MS, 1 h): without
+   * it the company stayed due and was crawled, and recorded FAILED, again on every 15-minute tick.
    */
   async recordCompanyFailure(
     companyId: string,
@@ -533,6 +536,7 @@ export class IngestService implements OnModuleInit {
     this.logger.warn(
       `[${source}] company ${companyId} crawl failed: ${reason}`,
     );
+    await this.bumpNextCrawl(companyId, /* failed */ true);
     return { crawlRunId: run.id };
   }
 

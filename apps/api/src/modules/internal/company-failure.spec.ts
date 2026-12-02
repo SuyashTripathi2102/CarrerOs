@@ -17,16 +17,34 @@ interface CreateRunArgs {
   };
 }
 
+interface UpdateCompanyArgs {
+  where: { id: string };
+  data: { nextCrawlAt?: Date };
+}
+
 function ingestOver(companies: string[]) {
   const created: CreateRunArgs[] = [];
+  const updates: UpdateCompanyArgs[] = [];
+  const order: string[] = [];
   const prisma = {
     company: {
+      // COLD (24 h) so that the tier interval can never pass for the 1 h failure backoff.
       findUnique: ({ where }: { where: { id: string } }) =>
-        Promise.resolve(companies.includes(where.id) ? { id: where.id } : null),
+        Promise.resolve(
+          companies.includes(where.id)
+            ? { id: where.id, crawlTier: 'COLD' }
+            : null,
+        ),
+      update: (args: UpdateCompanyArgs) => {
+        updates.push(args);
+        order.push('company.update');
+        return Promise.resolve({ id: args.where.id });
+      },
     },
     crawlRun: {
       create: (args: CreateRunArgs) => {
         created.push(args);
+        order.push('crawlRun.create');
         return Promise.resolve({ id: 'run-1' });
       },
     },
@@ -39,13 +57,18 @@ function ingestOver(companies: string[]) {
       {} as never,
     ),
     created,
+    updates,
+    order,
   };
 }
 
 beforeEach(() => {
   jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
 });
-afterEach(() => jest.restoreAllMocks());
+afterEach(() => {
+  jest.useRealTimers();
+  jest.restoreAllMocks();
+});
 
 describe('IngestService.recordCompanyFailure (B2)', () => {
   it('records one FAILED crawl run for the company, with its source and reason', async () => {
@@ -63,12 +86,30 @@ describe('IngestService.recordCompanyFailure (B2)', () => {
     expect(created[0].data.finishedAt).toEqual(created[0].data.startedAt);
   });
 
-  it('refuses an unknown company and records nothing', async () => {
-    const { service, created } = ingestOver([]);
+  it('records the run, then moves the next crawl exactly one hour ahead (the failure backoff)', async () => {
+    const now = new Date('2026-12-03T10:00:00.000Z');
+    jest.useFakeTimers().setSystemTime(now);
+    const { service, created, updates, order } = ingestOver(['company-1']);
+
+    await service.recordCompanyFailure('company-1', 'greenhouse', '-> 429');
+
+    expect(created).toHaveLength(1);
+    expect(updates).toEqual([
+      {
+        where: { id: 'company-1' },
+        data: { nextCrawlAt: new Date(now.getTime() + 60 * 60 * 1000) },
+      },
+    ]);
+    expect(order).toEqual(['crawlRun.create', 'company.update']);
+  });
+
+  it('refuses an unknown company: records nothing and moves nothing', async () => {
+    const { service, created, updates } = ingestOver([]);
     await expect(
       service.recordCompanyFailure('nope', 'greenhouse', 'x'),
     ).rejects.toBeInstanceOf(NotFoundException);
     expect(created).toHaveLength(0);
+    expect(updates).toHaveLength(0);
   });
 });
 

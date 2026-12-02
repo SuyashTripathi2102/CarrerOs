@@ -147,7 +147,7 @@ export class InternalController {
     return this.ingest.reconcileEmbeddings();
   }
 
-  /** A board crawl whose every request failed: recorded FAILED, not as an empty success. */
+  /** A company crawl that failed in the worker: recorded FAILED, and retried after the 1 h backoff. */
   @Post('companies/:id/crawl-failed')
   recordCompanyFailure(@Param('id') companyId: string, @Body() body: unknown) {
     const parsed = CompanyCrawlFailureSchema.safeParse(body);
@@ -159,6 +159,7 @@ export class InternalController {
     );
   }
 
+  /** A board crawl whose every request failed: recorded FAILED, not as an empty success. */
   @Post('boards/failed')
   recordBoardFailure(@Body() body: unknown) {
     const parsed = BoardFailureSchema.safeParse(body);
