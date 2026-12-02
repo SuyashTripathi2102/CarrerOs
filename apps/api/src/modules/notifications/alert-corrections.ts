@@ -65,6 +65,15 @@ export const CORRECTION_WINDOW_MS = 48 * 3_600_000;
  *   beforeSend      S2: after the claim commits SENDING, before the Telegram call (K7, K23).
  *   beforeOutcome   S2: after the Telegram call, before the outcome write (K7).
  *   inOutcomeWrite  S2: inside each attempt of the outcome write, under the lock (K7).
+ *                   beforeRelease, beforeSend, beforeOutcome and inOutcomeWrite also run for a
+ *                   summary (S3), with the summary's id.
+ *   formingLocked   S3: inside a forming transaction, right after the per-user lock (K40).
+ *   beforeAbsorb    S3: inside a forming transaction, after a correction is judged and before
+ *                   the compare-and-set that absorbs it (K15).
+ *   inForming       S3: inside a forming transaction, after the summary is created and every
+ *                   coverage row transferred, before the commit (K15).
+ *   afterSummaryClaimRead  S3: inside a summary's claim, after every read and before any write
+ *                   (K40).
  */
 export const correctionTestHooks: {
   afterWrite?: (correctionId: string) => Promise<void>;
@@ -73,6 +82,10 @@ export const correctionTestHooks: {
   beforeSend?: (correctionId: string) => Promise<void>;
   beforeOutcome?: (correctionId: string) => Promise<void>;
   inOutcomeWrite?: (correctionId: string) => Promise<void>;
+  formingLocked?: (userId: string) => Promise<void>;
+  beforeAbsorb?: (correctionId: string) => Promise<void>;
+  inForming?: (summaryId: string) => Promise<void>;
+  afterSummaryClaimRead?: (summaryId: string) => Promise<void>;
 } = {};
 
 export interface CorrectionInput {
@@ -284,6 +297,89 @@ export function planCorrection(f: CorrectionFacts): CorrectionPlan {
     ? 'plain'
     : 'if-you-saw';
   return then({ kind: f.configured ? 'send' : 'in-app', wording });
+}
+
+/*
+ * Slice S3: summaries (design revision 7.2, approved 2 Dec 2026, 5.5). The pass itself is in
+ * NotificationsService; the limits, the record check and the forming decision are here.
+ */
+
+/** A summary replaces the individual corrections when more than this many can be sent (D4). */
+export const SUMMARY_ABOVE = 3;
+/** At most this many corrections are absorbed into one summary (B4). */
+export const SUMMARY_MAX_ITEMS = 20;
+/** At most this many users' groups are formed per pass (B4). */
+export const SUMMARY_USERS_PER_PASS = 20;
+
+/** One absorbed correction, as the summary records it when formed (B7). */
+export interface SummaryItem {
+  correctionId: string;
+  correctsMatchId: string;
+  jobId: string;
+  /** The alert rows it covered when absorbed. The coverage table is authoritative. */
+  alertRowIds: string[];
+  /** The correction's `createdAt` (ISO): the 48 h window is per item (B5). */
+  createdAt: string;
+}
+
+export type SummaryRead =
+  { ok: true; items: SummaryItem[] } | { ok: false; problem: string };
+
+/** A summary's item list, checked item by item. Anything else makes the summary malformed. */
+export function parseSummary(payload: unknown): SummaryRead {
+  const items =
+    payload && typeof payload === 'object' && !Array.isArray(payload)
+      ? (payload as { items?: unknown }).items
+      : undefined;
+  if (!Array.isArray(items) || items.length === 0)
+    return { ok: false, problem: 'no item list' };
+  if (items.length > SUMMARY_MAX_ITEMS)
+    return {
+      ok: false,
+      problem: `${items.length} items, more than ${SUMMARY_MAX_ITEMS}`,
+    };
+  const text = (v: unknown): v is string => typeof v === 'string' && v !== '';
+  const out: SummaryItem[] = [];
+  for (const [i, raw] of items.entries()) {
+    const item = (
+      raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+    ) as Record<string, unknown>;
+    const ids = item.alertRowIds;
+    const created = item.createdAt;
+    if (
+      !text(item.correctionId) ||
+      !text(item.correctsMatchId) ||
+      !text(item.jobId) ||
+      !Array.isArray(ids) ||
+      ids.length === 0 ||
+      !ids.every(text) ||
+      !text(created) ||
+      Number.isNaN(Date.parse(created)) ||
+      new Date(created).toISOString() !== created
+    )
+      return { ok: false, problem: `item ${i} is malformed` };
+    out.push({
+      correctionId: item.correctionId,
+      correctsMatchId: item.correctsMatchId,
+      jobId: item.jobId,
+      alertRowIds: ids,
+      createdAt: created,
+    });
+  }
+  return { ok: true, items: out };
+}
+
+/**
+ * B1: what forming does with one user's due corrections, once each is judged by 5.2's checks.
+ * Only the corrections that pass the checks are counted, and if one waits on an alert in
+ * flight, the whole group waits one pass.
+ */
+export function planSummary(group: {
+  waits: boolean;
+  sendable: number;
+}): 'wait' | 'form' | 'none' {
+  if (group.waits) return 'wait';
+  return group.sendable > SUMMARY_ABOVE ? 'form' : 'none';
 }
 
 /**
