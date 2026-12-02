@@ -120,13 +120,18 @@ const validUrl = (u: string | undefined): string | null => {
  */
 export const UNTRUSTED_SOURCES: readonly string[] = ['fiondr.com'];
 
-/** The bare host of a Jooble `source` value ("https://www.x.com/a" -> "x.com"), or "". */
+/**
+ * The bare host of a Jooble `source` value ("https://www.x.com./a" -> "x.com"), or "". A trailing
+ * DNS dot ("fiondr.com." is the same domain as "fiondr.com") is removed, so it cannot slip past
+ * UNTRUSTED_SOURCES.
+ */
 export function sourceHost(source: string | undefined): string {
   return (source ?? '')
     .trim()
     .toLowerCase()
     .replace(/^[a-z]+:\/\//, '')
     .replace(/[/?#:].*$/, '')
+    .replace(/\.+$/, '')
     .replace(/^www\./, '');
 }
 
