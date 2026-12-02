@@ -91,4 +91,18 @@ describe('global throttle with the internal-token exemption (B1)', () => {
     const codes = await burst(app, 101, '');
     expect(codes[100]).toBe(429);
   }, 30_000);
+
+  it('a non-ASCII header with the token’s character count is throttled like a wrong token, never a 500', async () => {
+    app = await appWith(TOKEN);
+    const codes = await burst(app, 101, 'é' + 'x'.repeat(TOKEN.length - 1));
+    expect(codes.slice(0, 100).every((c) => c === 200)).toBe(true);
+    expect(codes[100]).toBe(429);
+  }, 30_000);
+
+  it('a non-ASCII header of another length is throttled the same way', async () => {
+    app = await appWith(TOKEN);
+    const codes = await burst(app, 101, 'é'.repeat(5));
+    expect(codes.slice(0, 100).every((c) => c === 200)).toBe(true);
+    expect(codes[100]).toBe(429);
+  }, 30_000);
 });
