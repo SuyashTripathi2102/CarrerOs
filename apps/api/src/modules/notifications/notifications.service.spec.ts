@@ -21,6 +21,7 @@ const PUBLIC = 'https://careeros.example.com';
 
 const baseMatch = (id = 'match-1') => ({
   id,
+  userId: 'user-1', // the match's own user, as user.id below: settle() checks it
   jobId: `job-${id}`,
   opportunityScore: 90,
   overallScore: 80,
