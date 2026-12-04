@@ -90,8 +90,12 @@ function build(
   /* eslint-disable @typescript-eslint/require-await */
   const prisma: Record<string, unknown> = {
     $executeRaw: async () => 1,
-    // The retry query: the newest row of every alert.
-    $queryRaw: async () => {
+    // The retry query: the newest row of every alert. S4: claim() also reads its F-a/F-c
+    // decision in one statement (plan r4, 4.1); this fake's match is APPLY under the user's
+    // active version, as every match here is, so that statement answers so.
+    $queryRaw: async (query?: unknown) => {
+      if (Array.isArray(query) && query.join('?').includes('AS active'))
+        return [{ verdict: baseMatch().verdict, active: true }];
       const newest = new Map<unknown, Row>();
       for (const r of calls.rows) {
         const seen = newest.get(r.payload.matchId);

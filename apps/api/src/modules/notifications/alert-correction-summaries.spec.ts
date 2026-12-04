@@ -40,11 +40,14 @@ describe('planSummary (B1)', () => {
 });
 
 describe('parseSummary (B7)', () => {
+  // S4 (plan r4, 4.3; acceptance criterion 2): fictional ids in the formats the writers
+  // produce, a cuid for notification rows and jobs here, a UUID v4 for the match (the guard
+  // inserts matches with randomUUID()). Production behaviour is unchanged by this fixture.
   const item = {
-    correctionId: 'c1',
-    correctsMatchId: 'm1',
-    jobId: 'j1',
-    alertRowIds: ['a1', 'a2'],
+    correctionId: 'cfixturecorrection0000001',
+    correctsMatchId: '3f2b8c1e-4d5a-4b6c-9e7f-0a1b2c3d4e5f',
+    jobId: 'cfixturejob00000000000001',
+    alertRowIds: ['cfixturealertrow000000001', 'cfixturealertrow000000002'],
     createdAt: '2026-12-01T10:00:00.000Z',
   };
 

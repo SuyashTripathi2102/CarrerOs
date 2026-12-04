@@ -309,9 +309,18 @@ describeDb('alert delivery against Postgres', () => {
     const user = await prisma.user.create({
       data: { email: `w2-${++seq}@example.test` },
     });
-    const resume = await prisma.resume.create({ data: { userId: user.id } });
+    // S4 (F-c): as production writes it, the user's first resume is primary and the version
+    // that matches were scored against is activated. Only the fixture changes; no assertion.
+    const resume = await prisma.resume.create({
+      data: { userId: user.id, isPrimary: true },
+    });
     const version = await prisma.resumeVersion.create({
-      data: { resumeId: resume.id, versionNumber: 1, fileKey: 'k' },
+      data: {
+        resumeId: resume.id,
+        versionNumber: 1,
+        fileKey: 'k',
+        activatedAt: new Date(),
+      },
     });
     const company = await prisma.company.create({
       data: { name: `Acme ${seq}` },
@@ -1128,9 +1137,17 @@ describeDb('alert delivery against Postgres', () => {
       const user = await prisma.user.create({
         data: { email: `w2-scale@example.test` },
       });
-      const resume = await prisma.resume.create({ data: { userId: user.id } });
+      // S4 (F-c): a primary resume with an activated version, as production writes it.
+      const resume = await prisma.resume.create({
+        data: { userId: user.id, isPrimary: true },
+      });
       const version = await prisma.resumeVersion.create({
-        data: { resumeId: resume.id, versionNumber: 1, fileKey: 'k' },
+        data: {
+          resumeId: resume.id,
+          versionNumber: 1,
+          fileKey: 'k',
+          activatedAt: new Date(),
+        },
       });
       const company = await prisma.company.create({
         data: { name: 'Acme scale' },

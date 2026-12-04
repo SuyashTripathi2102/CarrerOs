@@ -39,6 +39,7 @@ import {
   type CorrectionWording,
   type SummaryItem,
 } from './alert-corrections';
+import { activeVersionSql } from '../matching/active-resume.sql';
 import { lockAlert, lockUserCorrections } from './alert-lock';
 import { InlineButton, TelegramChannel, TelegramSendError } from './channels';
 import { publicDashboardUrl } from './dashboard-url';
@@ -120,6 +121,8 @@ type Judgement = {
   } | null;
   covered: { alertRowId: string; payload: unknown; read: DeliveryRead }[];
   actedOn: boolean;
+  /** S4, A7: the match's version is not the active one, and the active version's match is APPLY. */
+  supersededByActiveVersion: boolean;
 };
 
 @Injectable()
@@ -603,12 +606,7 @@ export class NotificationsService {
     const staleIso = new Date(now.getTime() - STALE_SENDING_MS).toISOString();
     const rows = await this.prisma.$queryRaw<OptionTwoRow[]>`
       WITH ${optionTwoRowsSql(nowIso)},
-      over AS (
-        SELECT "userId" FROM v
-        WHERE kind = ${CORRECTION_KIND} AND due
-        GROUP BY "userId"
-        HAVING count(*) > ${SUMMARY_ABOVE}
-      ),
+      ${overUsersCte},
       picked AS (
         (SELECT 'due' AS bucket, id, NULL::bigint AS "malformedTotal"
          FROM v
@@ -747,13 +745,15 @@ export class NotificationsService {
   }
 
   /**
-   * 5.5, forming (S3): for the users with more than SUMMARY_ABOVE due corrections, those whose
-   * oldest due correction is oldest first, at most SUMMARY_USERS_PER_PASS. Skipped without
-   * Telegram, or while it is held (B3).
+   * 5.5, forming (S3): for the users with more than SUMMARY_ABOVE distinct due matches (S4),
+   * those whose oldest due correction is oldest first, at most SUMMARY_USERS_PER_PASS. Skipped
+   * without Telegram, or while it is held (B3).
    *
    * Returns what the individual path needs (B4): `exclude`, whether it must leave alone a user
-   * who still has more than SUMMARY_ABOVE due (only when summaries are possible, that is with
-   * Telegram configured: without it, each correction is recorded in-app on its own, A4); and
+   * who still has more than SUMMARY_ABOVE distinct due matches, counted by the same rule
+   * (formingUsersSql and B4's CTE share it; S4). That holds only when summaries are possible,
+   * that is with Telegram configured: without it, each correction is recorded in-app on its
+   * own (A4). And
    * `waiting`, the users whose group waits in this pass (B1), at most SUMMARY_USERS_PER_PASS.
    */
   private async formSummaries(
@@ -762,14 +762,9 @@ export class NotificationsService {
     if (!this.telegram.isConfigured()) return { exclude: false, waiting: [] };
     if (this.telegram.heldReason() !== null)
       return { exclude: true, waiting: [] };
-    const users = await this.prisma.$queryRaw<{ userId: string }[]>`
-      WITH ${optionTwoRowsSql(clock().toISOString())}
-      SELECT "userId" FROM v
-      WHERE kind = ${CORRECTION_KIND} AND due
-      GROUP BY "userId"
-      HAVING count(*) > ${SUMMARY_ABOVE}
-      ORDER BY min(due_iso COLLATE "C"), "userId"
-      LIMIT ${SUMMARY_USERS_PER_PASS}`;
+    const users = await this.prisma.$queryRaw<{ userId: string }[]>(
+      formingUsersSql(clock().toISOString()),
+    );
     const waiting: string[] = [];
     for (const { userId } of users) {
       try {
@@ -788,7 +783,8 @@ export class NotificationsService {
 
   /**
    * Forming one user's summary (5.5), in one transaction: the per-user lock; the user's due
-   * corrections, oldest due first, at most SUMMARY_MAX_ITEMS; their per-alert locks in
+   * corrections, at most one per match (S4: the oldest due, ties to the smallest id), oldest
+   * due first, at most SUMMARY_MAX_ITEMS (formingPickSql); their per-alert locks in
    * match-id order; each correction re-read under its lock and judged as 5.2 judges it, with
    * 5.2's writes; then planSummary() (B1). A summary absorbs the corrections that can be sent:
    * each is moved to FAILED `summarised in <id>` by a version compare-and-set, and its coverage
@@ -803,12 +799,10 @@ export class NotificationsService {
       if (correctionTestHooks.formingLocked)
         await correctionTestHooks.formingLocked(userId);
       const now = clock();
-      const picked = await tx.$queryRaw<{ id: string; version: bigint }[]>`
-        WITH ${optionTwoRowsSql(now.toISOString(), userId)}
-        SELECT id, (d->>'version')::bigint AS version FROM v
-        WHERE kind = ${CORRECTION_KIND} AND due
-        ORDER BY due_iso COLLATE "C", id
-        LIMIT ${SUMMARY_MAX_ITEMS}`;
+      // S4 (plan r4, 4.4): at most one correction per match, the oldest due (ties: smallest id).
+      const picked = await tx.$queryRaw<{ id: string; version: bigint }[]>(
+        formingPickSql(now.toISOString(), userId),
+      );
       if (picked.length <= SUMMARY_ABOVE) return 'none';
       const matchOf = new Map(
         (
@@ -917,15 +911,25 @@ export class NotificationsService {
           createdAt: s.createdAt.toISOString(),
         });
       }
+      const payload = {
+        kind: CORRECTION_SUMMARY_KIND,
+        items,
+        delivery: queued(now),
+      };
+      if (correctionTestHooks.beforeSummaryWrite)
+        await correctionTestHooks.beforeSummaryWrite(payload);
+      // S4 belt (plan r4, 4.4): never commit a summary that its own claim would refuse. A throw
+      // rolls the whole forming transaction back (K15's path); formSummaries() logs it.
+      const check = parseSummary(payload);
+      if (!check.ok)
+        throw new Error(
+          `forming would write a malformed summary (${check.problem}); nothing is formed`,
+        );
       const summary = await tx.notification.create({
         data: {
           userId,
           type: NotificationType.NEW_MATCHES,
-          payload: {
-            kind: CORRECTION_SUMMARY_KIND,
-            items,
-            delivery: queued(now),
-          } as unknown as Prisma.InputJsonValue,
+          payload: payload as unknown as Prisma.InputJsonValue,
         },
         select: { id: true },
       });
@@ -1415,6 +1419,16 @@ export class NotificationsService {
    * What 5.2 judges a correction, or one item of a summary, by: the match as it is now, the
    * covered alert rows that `coverage` selects, and the application. Read under the match's
    * per-alert lock, which the caller holds.
+   *
+   * S4 (plan r4, 4.2): the match is read in ONE statement, the A7 decision point, together
+   * with the user's active resume version and that version's match for the same job. One
+   * statement has one snapshot, so the active version and its match can never be an
+   * inconsistent pair, and the match's own verdict comes from the same moment. A plain read:
+   * no new lock.
+   *
+   * S4 r2 (ownership): the match must belong to `userId`, the correction's or summary's own
+   * user. The match id comes from a JSON payload; one that names another user's match reads as
+   * no match ("match no longer exists"), so it is never judged or sent to this user (K57b).
    */
   private async readJudgement(
     tx: Prisma.TransactionClient,
@@ -1422,18 +1436,49 @@ export class NotificationsService {
     matchId: string,
     coverage: Prisma.AlertCorrectionCoverageWhereInput,
   ): Promise<Judgement> {
-    const match = await tx.jobMatch.findUnique({
-      where: { id: matchId },
-      select: {
-        verdict: true,
-        verdictCode: true,
-        verdictReason: true,
-        jobId: true,
-        job: {
-          select: { title: true, company: { select: { name: true } } },
-        },
-      },
-    });
+    if (correctionTestHooks.beforeJudgementRead)
+      await correctionTestHooks.beforeJudgementRead(matchId);
+    const [m] = await tx.$queryRaw<
+      {
+        verdict: string | null;
+        verdictCode: string | null;
+        verdictReason: string | null;
+        jobId: string;
+        title: string;
+        company: string;
+        resumeVersionId: string;
+        activeVersion: string | null;
+        activeVerdict: string | null;
+      }[]
+    >`
+      SELECT m.verdict, m."verdictCode", m."verdictReason", m."jobId",
+             j.title, c.name AS company, m."resumeVersionId",
+             av.id AS "activeVersion", am.verdict AS "activeVerdict"
+      FROM job_matches m
+      JOIN jobs j ON j.id = m."jobId"
+      JOIN companies c ON c.id = j."companyId"
+      LEFT JOIN resume_versions av ON av.id = (${activeVersionSql(userId)})
+      LEFT JOIN job_matches am
+        ON am."userId" = m."userId" AND am."jobId" = m."jobId"
+       AND am."resumeVersionId" = av.id
+      WHERE m.id = ${matchId} AND m."userId" = ${userId}`;
+    if (correctionTestHooks.afterJudgementRead)
+      await correctionTestHooks.afterJudgementRead(matchId);
+    const match = m
+      ? {
+          verdict: m.verdict,
+          verdictCode: m.verdictCode,
+          verdictReason: m.verdictReason,
+          jobId: m.jobId,
+          job: { title: m.title, company: { name: m.company } },
+        }
+      : null;
+    // A7 (D-S4-1 (ii)): only when a newer active version's match for the job says APPLY.
+    const supersededByActiveVersion =
+      !!m &&
+      m.activeVersion !== null &&
+      m.activeVersion !== m.resumeVersionId &&
+      m.activeVerdict === 'APPLY';
     const covered = (
       await tx.alertCorrectionCoverage.findMany({
         where: coverage,
@@ -1448,7 +1493,7 @@ export class NotificationsService {
     const actedOn = match
       ? await this.alreadyActedOn(userId, match.jobId, tx)
       : false;
-    return { match, covered, actedOn };
+    return { match, covered, actedOn, supersededByActiveVersion };
   }
 
   /** planCorrection() (5.2's checks, in the design's order) over a judgement. */
@@ -1470,6 +1515,7 @@ export class NotificationsService {
       actedOn: judgement.actedOn,
       configured,
       held,
+      supersededByActiveVersion: judgement.supersededByActiveVersion,
     });
   }
 
@@ -1932,6 +1978,8 @@ export class NotificationsService {
     payload: Record<string, unknown>,
     buttons?: InlineButton[][],
   ): Promise<Delivery> {
+    if (correctionTestHooks.beforeAlertClaim)
+      await correctionTestHooks.beforeAlertClaim(matchId);
     const claim = await this.claim(matchId, userId, notifiedAt, {
       text,
       ...payload,
@@ -2003,6 +2051,26 @@ export class NotificationsService {
 
     return this.prisma.$transaction(async (tx) => {
       await this.lockAlert(tx, matchId);
+      // S4 (plan r4, 4.1): F-a and F-c decide from this one statement, the decision point. One
+      // statement has one snapshot, so the verdict and the active version come from the same
+      // moment. A plain read: no row lock and no new lock, so the lock order is unchanged. An
+      // activation or a verdict change that commits after it is not seen (K16d, K16b).
+      // S4 r3 (ownership first): it is read first, and the match must belong to this alert's
+      // user. If it does not, or the match is gone, the claim is held before any delivery record
+      // is read or written (K57a, K57d). The only caller passes the match's own user; this makes
+      // it explicit. F-a and F-c act on it further down, after the delivery record's own checks.
+      const [decision] = await tx.$queryRaw<
+        { verdict: string | null; active: boolean }[]
+      >`
+        SELECT m.verdict,
+               COALESCE(m."resumeVersionId" = (${activeVersionSql(userId)}), false) AS active
+        FROM job_matches m
+        WHERE m.id = ${matchId} AND m."userId" = ${userId}`;
+      if (correctionTestHooks.afterAlertDecision)
+        await correctionTestHooks.afterAlertDecision(matchId);
+      if (!decision)
+        return { kind: 'held', reason: 'its match no longer exists' };
+
       const row = await tx.notification.findFirst({
         where: {
           userId,
@@ -2087,6 +2155,31 @@ export class NotificationsService {
             kind: 'held',
             reason: `retry not due before ${state.nextAttemptAt}`,
           };
+      }
+
+      // F-a and F-c, from the decision read at the top (S4 r3: read there, acted on here).
+      // F-a (D-S4-4): nothing is written. A waiting row stays as it is, as maybeNotifyMatch()'s
+      // own verdict gate leaves it.
+      if (decision.verdict !== 'APPLY')
+        return {
+          kind: 'held',
+          reason: `its verdict is now ${decision.verdict ?? 'unset'}, not APPLY`,
+        };
+      // F-c (D-S4-3): a waiting row ends FAILED; a first send creates no row at all.
+      if (!decision.active) {
+        if (!row || !state)
+          return {
+            kind: 'held',
+            reason:
+              'its resume version is no longer the active one; nothing recorded',
+          };
+        if (!(await save(failedUnsent(state, now, 'version no longer active'))))
+          return changed;
+        return {
+          kind: 'held',
+          reason:
+            'its resume version is no longer the active one; ended FAILED (version no longer active)',
+        };
       }
 
       if (inAppOnlyChannel) {
@@ -2306,6 +2399,72 @@ function optionTwoRowsSql(nowIso: string, userId?: string): Prisma.Sql {
                 AND due_iso COLLATE "C" <= ${nowIso}) AS due
         FROM w
       )`;
+}
+
+/*
+ * S4 (plan r4, 4.4): one rule for what counts as a due correction, and one key (m_text, the
+ * correction's correctsMatchId), read by the three queries that must agree: the users forming
+ * considers, the corrections it picks, and B4's count. Each reads the `v` CTE above.
+ */
+const DUE_CORRECTION = Prisma.sql`kind = ${CORRECTION_KIND} AND due`;
+
+/** The users with more than SUMMARY_ABOVE distinct due matches, grouped from `v`. */
+const DUE_GROUP_BY_USER = Prisma.sql`FROM v WHERE ${DUE_CORRECTION}
+      GROUP BY "userId"
+      HAVING count(DISTINCT m_text) > ${SUMMARY_ABOVE}`;
+
+/** B4's CTE: the users the individual path leaves to forming. */
+const overUsersCte = Prisma.sql`over AS (SELECT "userId" ${DUE_GROUP_BY_USER})`;
+
+/**
+ * The pick's ordering keys after the match: the earliest due first, then the smallest id. This
+ * one list builds both the inner ORDER BY (after m_text, for DISTINCT ON) and the outer one, so
+ * the tie-break cannot be dropped from one and kept in the other. Ids are unique, so the order
+ * is total (K54).
+ */
+export const PICK_ORDER_KEYS: readonly string[] = [
+  'due_iso COLLATE "C"',
+  'id COLLATE "C"',
+];
+const pickOrder = Prisma.raw(PICK_ORDER_KEYS.join(', '));
+
+/** The users forming considers this pass: the oldest due first, at most SUMMARY_USERS_PER_PASS. */
+export function formingUsersSql(nowIso: string): Prisma.Sql {
+  return Prisma.sql`
+      WITH ${optionTwoRowsSql(nowIso)}
+      SELECT "userId" ${DUE_GROUP_BY_USER}
+      ORDER BY min(due_iso COLLATE "C"), "userId"
+      LIMIT ${SUMMARY_USERS_PER_PASS}`;
+}
+
+/**
+ * One user's pick for forming: at most one due correction per match (the oldest due; on a
+ * tie, the smallest id), then at most SUMMARY_MAX_ITEMS of those, in the same order. DISTINCT ON
+ * needs its expression first in ORDER BY, so the choice is an inner query and the order and
+ * limit an outer one.
+ */
+export function formingPickSql(nowIso: string, userId: string): Prisma.Sql {
+  return Prisma.sql`
+      WITH ${optionTwoRowsSql(nowIso, userId)}
+      SELECT id, version FROM (
+        SELECT DISTINCT ON (m_text) id, (d->>'version')::bigint AS version, due_iso
+        FROM v WHERE ${DUE_CORRECTION}
+        ORDER BY m_text, ${pickOrder}
+      ) one_per_match
+      ORDER BY ${pickOrder}
+      LIMIT ${SUMMARY_MAX_ITEMS}`;
+}
+
+/** For tests (K55): the users B4 leaves to forming, through the CTE B4 itself uses. */
+export function overUsersSql(nowIso: string): Prisma.Sql {
+  return Prisma.sql`WITH ${optionTwoRowsSql(nowIso)}, ${overUsersCte}
+      SELECT "userId" FROM over`;
+}
+
+/** For tests (K55): one user's distinct due matches, by the same rule. */
+export function dueMatchesSql(nowIso: string, userId: string): Prisma.Sql {
+  return Prisma.sql`WITH ${optionTwoRowsSql(nowIso, userId)}
+      SELECT DISTINCT m_text AS "matchId" FROM v WHERE ${DUE_CORRECTION}`;
 }
 
 /** A correction that ends before any send (5.2): FAILED with its reason, attempts unchanged. */

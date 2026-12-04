@@ -74,6 +74,13 @@ export const CORRECTION_WINDOW_MS = 48 * 3_600_000;
  *                   coverage row transferred, before the commit (K15).
  *   afterSummaryClaimRead  S3: inside a summary's claim, after every read and before any write
  *                   (K40).
+ *   beforeAlertClaim       S4: between maybeNotifyMatch()'s read of the match and claim() (K9,
+ *                   K16a).
+ *   afterAlertDecision     S4: inside claim(), right after the F-a/F-c statement (K16d).
+ *   beforeJudgementRead    S4: right before the A7 statement in readJudgement() (K53).
+ *   afterJudgementRead     S4: right after the A7 statement in readJudgement() (K53).
+ *   beforeSummaryWrite     S4: inside a forming transaction, with the payload about to be
+ *                   written, before forming checks it with parseSummary() (K52).
  */
 export const correctionTestHooks: {
   afterWrite?: (correctionId: string) => Promise<void>;
@@ -86,6 +93,11 @@ export const correctionTestHooks: {
   beforeAbsorb?: (correctionId: string) => Promise<void>;
   inForming?: (summaryId: string) => Promise<void>;
   afterSummaryClaimRead?: (summaryId: string) => Promise<void>;
+  beforeAlertClaim?: (matchId: string) => Promise<void>;
+  afterAlertDecision?: (matchId: string) => Promise<void>;
+  beforeJudgementRead?: (matchId: string) => Promise<void>;
+  afterJudgementRead?: (matchId: string) => Promise<void>;
+  beforeSummaryWrite?: (payload: { items: unknown[] }) => Promise<void>;
 } = {};
 
 export interface CorrectionInput {
@@ -232,6 +244,11 @@ export interface CorrectionFacts {
   configured: boolean;
   /** Why sending is held (a configuration refusal), or null. */
   held: string | null;
+  /**
+   * S4, A7 (plan r4, D-S4-1 (ii)): the match's resume version is no longer the active one, and
+   * the active version's match for the same job is APPLY. Read in one statement (4.2).
+   */
+  supersededByActiveVersion?: boolean;
 }
 
 export type CorrectionOutcome =
@@ -264,6 +281,10 @@ export function planCorrection(f: CorrectionFacts): CorrectionPlan {
     return only({ kind: 'fail', reason: 'match no longer exists' });
   if (f.verdict === 'APPLY')
     return only({ kind: 'fail', reason: 'superseded: APPLY again' });
+  // A7: a newer resume version's recommendation for the same job is APPLY, so a correction
+  // about the old version would contradict it.
+  if (f.supersededByActiveVersion)
+    return only({ kind: 'fail', reason: 'superseded by the active version' });
   // A8: no code writes a null verdict. An unrecognised one is treated the same way: the
   // correction never sends a message it cannot word truthfully.
   if (f.verdict === null || !CORRECTABLE_VERDICTS.includes(f.verdict))
@@ -325,7 +346,23 @@ export interface SummaryItem {
 export type SummaryRead =
   { ok: true; items: SummaryItem[] } | { ok: false; problem: string };
 
-/** A summary's item list, checked item by item. Anything else makes the summary malformed. */
+/**
+ * S4 (plan r4, 4.3): the id formats the writers produce. A notification id (a correction, an
+ * alert row) is always a Prisma cuid. A job id or a match id is a cuid or the lowercase UUID v4
+ * that randomUUID() produces: jobs are inserted with it since July, and matches since the
+ * write-time guard. Nothing is coerced, trimmed or case-folded.
+ */
+const CUID = /^c[a-z0-9]{24}$/;
+const UUID_V4 =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const isCuid = (v: string) => CUID.test(v);
+const isCuidOrUuid = (v: string) => CUID.test(v) || UUID_V4.test(v);
+
+/**
+ * A summary's item list, checked item by item, then as a whole (S4): an id in the wrong format,
+ * or the same correction, match or alert row twice, makes the summary malformed. A malformed
+ * summary is never sent and never written (K43, K49). The problem names item positions only.
+ */
 export function parseSummary(payload: unknown): SummaryRead {
   const items =
     payload && typeof payload === 'object' && !Array.isArray(payload)
@@ -358,6 +395,19 @@ export function parseSummary(payload: unknown): SummaryRead {
       new Date(created).toISOString() !== created
     )
       return { ok: false, problem: `item ${i} is malformed` };
+    if (!isCuid(item.correctionId))
+      return { ok: false, problem: `item ${i} has a malformed correctionId` };
+    if (!isCuidOrUuid(item.correctsMatchId))
+      return {
+        ok: false,
+        problem: `item ${i} has a malformed correctsMatchId`,
+      };
+    if (!isCuidOrUuid(item.jobId))
+      return { ok: false, problem: `item ${i} has a malformed jobId` };
+    if (!ids.every(isCuid))
+      return { ok: false, problem: `item ${i} has a malformed alert row id` };
+    if (new Set(ids).size !== ids.length)
+      return { ok: false, problem: `item ${i} lists an alert row twice` };
     out.push({
       correctionId: item.correctionId,
       correctsMatchId: item.correctsMatchId,
@@ -366,6 +416,24 @@ export function parseSummary(payload: unknown): SummaryRead {
       createdAt: created,
     });
   }
+  const twice = (
+    key: (item: SummaryItem) => string[],
+    what: string,
+  ): string | null => {
+    const first = new Map<string, number>();
+    for (const [i, item] of out.entries())
+      for (const k of key(item)) {
+        const j = first.get(k);
+        if (j !== undefined) return `${what} in items ${j} and ${i}`;
+        first.set(k, i);
+      }
+    return null;
+  };
+  const problem =
+    twice((it) => [it.correctionId], 'duplicate correctionId') ??
+    twice((it) => [it.correctsMatchId], 'duplicate correctsMatchId') ??
+    twice((it) => it.alertRowIds, 'the same alert row');
+  if (problem) return { ok: false, problem };
   return { ok: true, items: out };
 }
 
