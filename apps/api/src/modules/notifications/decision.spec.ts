@@ -1,5 +1,5 @@
 import type { Eligibility } from '../matching/role-classification';
-import { decide, type DecisionInput } from './decision';
+import { decide, type DecisionInput, type RequirementCheck } from './decision';
 
 /** Fictional throughout: a strong resume match with nothing for or against it. */
 const input = (over: Partial<DecisionInput> = {}): DecisionInput => ({
@@ -162,4 +162,246 @@ describe('decide: no score line when the score was not the cause', () => {
       ).toMatchObject({ verdict, reasons: ['the gate said so'] });
     },
   );
+});
+
+/** The C3 skill check. 80 and a 95% match would be APPLY but for the skills. */
+describe('decide: with the skill check', () => {
+  const SKILLS = ['JavaScript', 'Node.js', 'React.js', 'MySQL'];
+  const read = (
+    missingMandatory: string[],
+    missingOptional: string[] = [],
+  ): RequirementCheck => ({
+    status: 'READ',
+    missingMandatory,
+    missingOptional,
+  });
+  const check = (
+    requirements: RequirementCheck,
+    over: Partial<DecisionInput> = {},
+  ) => decide(input({ requirements, candidateSkills: SKILLS, ...over }));
+
+  describe('mandatory and optional skills', () => {
+    it.each([
+      [['Java'], '⚠ required skill missing: Java'],
+      [
+        ['Java', 'Kafka', 'Python'],
+        '⚠ required skills missing: Java, Kafka, Python',
+      ],
+    ])('a missing mandatory skill stops APPLY: %j', (missing, line) => {
+      // missingSkills is empty on purpose: the old rule would say APPLY.
+      expect(check(read(missing))).toMatchObject({
+        verdict: 'CONSIDER',
+        reasons: [STRONG, line],
+      });
+    });
+
+    it('up to three mandatory gaps are no longer "learnable"', () => {
+      const missing = ['Java', 'Kafka', 'Python'];
+      const d = check(read(missing), { missingSkills: missing });
+      expect(d.verdict).toBe('CONSIDER');
+      expect(d.reasons.join('\n')).not.toContain('learnable');
+    });
+
+    it('optional skills never stop APPLY, however many', () => {
+      const optional = ['Docker', 'Kubernetes', 'Terraform', 'Jenkins', 'Helm'];
+      expect(
+        check(read([], optional), { missingSkills: optional }),
+      ).toMatchObject({
+        verdict: 'APPLY',
+        reasons: [
+          STRONG,
+          'optional skills missing: Docker, Kubernetes, Terraform, Jenkins…',
+        ],
+      });
+    });
+
+    it('names both kinds when both are missing', () => {
+      expect(check(read(['Java'], ['Docker']))).toMatchObject({
+        verdict: 'CONSIDER',
+        reasons: [
+          STRONG,
+          'optional skill missing: Docker',
+          '⚠ required skill missing: Java',
+        ],
+      });
+    });
+
+    it('nothing missing is APPLY with the usual text', () => {
+      expect(check(read([]))).toMatchObject({
+        verdict: 'APPLY',
+        reasons: [STRONG, NO_GAPS],
+      });
+    });
+  });
+
+  describe('close technologies', () => {
+    it('one close gap does not stop APPLY, and stays in the text', () => {
+      expect(check(read(['Next.js']))).toMatchObject({
+        verdict: 'APPLY',
+        reasons: [
+          STRONG,
+          'required skill missing: Next.js (close to your React.js)',
+        ],
+      });
+    });
+
+    it('a name the table ties to a skill you have is still shown', () => {
+      const d = check(read(['Django']), { candidateSkills: ['Python'] });
+      expect(d.verdict).toBe('APPLY');
+      expect(d.reasons).toContain(
+        'required skill missing: Django (close to your Python)',
+      );
+    });
+
+    it('two close gaps stop APPLY', () => {
+      expect(check(read(['Next.js', 'TypeScript']))).toMatchObject({
+        verdict: 'CONSIDER',
+        reasons: [
+          STRONG,
+          '⚠ required skills missing: Next.js (close to your React.js), TypeScript (close to your JavaScript)',
+        ],
+      });
+    });
+
+    it('two names for one technology are one gap', () => {
+      expect(check(read(['Postgres', 'PostgreSQL'])).verdict).toBe('APPLY');
+    });
+
+    it('a close gap does not excuse another one', () => {
+      const d = check(read(['Next.js', 'Java']));
+      expect(d.verdict).toBe('CONSIDER');
+      expect(d.reasons).toContain(
+        '⚠ required skills missing: Next.js (close to your React.js), Java',
+      );
+    });
+
+    it.each([
+      ['a whole discipline', 'React Native'],
+      ['a name the table does not know', 'Angular'],
+    ])('%s is never close: %s', (_why, skill) => {
+      expect(check(read([skill]))).toMatchObject({
+        verdict: 'CONSIDER',
+        reasons: [STRONG, `⚠ required skill missing: ${skill}`],
+      });
+    });
+
+    it('nothing is close when the candidate skills are unknown', () => {
+      const d = check(read(['Next.js']), { candidateSkills: undefined });
+      expect(d.verdict).toBe('CONSIDER');
+    });
+  });
+
+  describe('incomplete data is not complete data', () => {
+    it('a posting that names no required technology may be APPLY', () => {
+      expect(
+        check({ status: 'NONE_STATED', missingOptional: ['Docker'] }),
+      ).toMatchObject({
+        verdict: 'APPLY',
+        reasons: [
+          STRONG,
+          'the posting names no required technology',
+          'optional skill missing: Docker',
+        ],
+      });
+    });
+
+    it('requirements that could not be read stop APPLY', () => {
+      expect(check({ status: 'UNREADABLE' })).toMatchObject({
+        verdict: 'CONSIDER',
+        reasons: [STRONG, '⚠ the skill requirements could not be read in full'],
+      });
+    });
+
+    it('fields the AI left out stop APPLY, with their own text', () => {
+      expect(check({ status: 'FIELDS_MISSING' })).toMatchObject({
+        verdict: 'CONSIDER',
+        reasons: [
+          STRONG,
+          '⚠ required skills are unknown: the skill check came back incomplete',
+        ],
+      });
+    });
+
+    it('an unknown status is treated as not checked', () => {
+      const odd = { status: 'SOMETHING_ELSE' } as unknown as RequirementCheck;
+      expect(check(odd).verdict).toBe('CONSIDER');
+    });
+  });
+
+  describe('the other rules still hold', () => {
+    it('it never lifts a low score', () => {
+      expect(check(read([]), { opportunityScore: 70 })).toMatchObject({
+        verdict: 'CONSIDER',
+        reasons: [belowApply(70), STRONG, NO_GAPS],
+      });
+      expect(check(read(['Java']), { opportunityScore: 55 })).toMatchObject({
+        verdict: 'SKIP',
+        code: 'SCORE_BELOW_BAR',
+      });
+    });
+
+    it('another blocker still stops APPLY', () => {
+      expect(check(read([]), { modules: modules(20) }).verdict).toBe(
+        'CONSIDER',
+      );
+    });
+
+    it('STALE and an ineligible role come first', () => {
+      expect(check(read([]), { ageDays: 90 }).code).toBe('STALE');
+      const refused = eligibility({
+        eligible: false,
+        code: 'NOT_DEVELOPMENT',
+        reason: 'the gate said so',
+      });
+      expect(check(read([]), { eligibility: refused })).toMatchObject({
+        verdict: 'SKIP',
+        reasons: ['the gate said so'],
+      });
+    });
+
+    it('only mandatory gaps count towards a core-stack mismatch', () => {
+      const five = ['Java', 'Kafka', 'Python', 'PHP', 'Scala'];
+      const weak = { resumeMatch: 45, missingSkills: five };
+      expect(check(read(five), weak).code).toBe('CORE_STACK_MISMATCH');
+      expect(check(read([], five), weak).code).not.toBe('CORE_STACK_MISMATCH');
+      const none = { status: 'NONE_STATED', missingOptional: five } as const;
+      expect(check(none, weak).code).not.toBe('CORE_STACK_MISMATCH');
+    });
+
+    it.each([
+      ['UNREADABLE', 5],
+      ['UNREADABLE', 8],
+      ['FIELDS_MISSING', 5],
+      ['FIELDS_MISSING', 8],
+    ] as const)(
+      'unverified gaps are no proof of a core-stack mismatch: %s, %i old gaps',
+      (status, count) => {
+        const missingSkills = Array.from({ length: count }, (_, i) => `S${i}`);
+        const weak = { resumeMatch: 45, missingSkills };
+        const d = check({ status }, weak);
+        expect(d).toMatchObject({
+          verdict: 'CONSIDER',
+          code: 'TARGET_ROLE_ELIGIBLE',
+        });
+        expect(d.reasons.join('\n')).not.toContain('core stack mismatch');
+        // The same match without a skill check keeps the old rule.
+        expect(decide(input(weak)).code).toBe('CORE_STACK_MISMATCH');
+      },
+    );
+  });
+});
+
+describe('decide: without the skill check, the old rule', () => {
+  it.each([
+    [[], 'APPLY', NO_GAPS],
+    [['a', 'b', 'c'], 'APPLY', 'missing only a, b, c — learnable'],
+    [['a', 'b', 'c', 'd'], 'CONSIDER', '⚠ 4 skill gaps (a, b, c, d…)'],
+  ])('gaps %j: %s', (missingSkills, verdict, line) => {
+    const old = decide(input({ missingSkills }));
+    expect(old).toMatchObject({ verdict, reasons: [STRONG, line] });
+    // The candidate's skills alone change nothing.
+    expect(
+      decide(input({ missingSkills, candidateSkills: ['React.js'] })),
+    ).toEqual(old);
+  });
 });

@@ -1,4 +1,13 @@
-import type { Eligibility, EligibilityCode } from '../matching/role-classification';
+import {
+  canonicalTech,
+  offPathDiscipline,
+  specializationBreakdown,
+} from '../matching/role-classification';
+import type {
+  Eligibility,
+  EligibilityCode,
+  JobClassification,
+} from '../matching/role-classification';
 import type { ScoreModule } from '../opportunity/opportunity.service';
 
 /**
@@ -7,6 +16,20 @@ import type { ScoreModule } from '../opportunity/opportunity.service';
  * probabilities; every reason traces to a stored score. Honest bands until
  * the applications tracker provides real outcome data (Phase F).
  */
+
+/**
+ * What is known about the skills this posting requires. Each way of not knowing has its
+ * own status, so missing data can never read as "nothing is missing".
+ */
+export type RequirementCheck =
+  /** The requirements were read. "Any one of" counts as met by one of the skills. */
+  | { status: 'READ'; missingMandatory: string[]; missingOptional: string[] }
+  /** Read, and the posting names no mandatory technology. */
+  | { status: 'NONE_STATED'; missingOptional: string[] }
+  /** Cut off or unreadable. */
+  | { status: 'UNREADABLE' }
+  /** The AI answered without the fields this needs. */
+  | { status: 'FIELDS_MISSING' };
 
 export interface DecisionInput {
   opportunityScore: number;
@@ -26,6 +49,10 @@ export interface DecisionInput {
   evergreen?: boolean;
   /** Company added ≥3 jobs in the last 14 days — observably still hiring. */
   activelyHiring?: boolean;
+  /** Absent for a match scored before this existed: the missingSkills rule applies. */
+  requirements?: RequirementCheck;
+  /** The candidate's skills. Read only with `requirements`, to spot a close technology. */
+  candidateSkills?: string[];
 }
 
 export interface Decision {
@@ -44,6 +71,77 @@ const LEARNABLE_GAP = 3; // ≤ this many missing skills reads as "learnable"
 // explains it use the same two numbers, so the text cannot drift from the rule.
 const APPLY_MIN_SCORE = 75;
 const CONSIDER_MIN_SCORE = 60;
+
+/**
+ * The candidate's skill that the existing tables tie to a missing one, or null. No new
+ * equivalences here, and a whole discipline (React Native for a React developer) is never
+ * close.
+ */
+function closeSkill(missing: string, candidateSkills: string[]): string | null {
+  const job = {
+    requiredSkills: [missing],
+    specialization: [] as string[],
+  } as JobClassification;
+  if (offPathDiscipline(job, candidateSkills)) return null;
+  const { strong, transferable } = specializationBreakdown(
+    job,
+    candidateSkills,
+  );
+  if (strong.length === 0) return transferable[0]?.via ?? null;
+  // One token for both names, e.g. Django and Python: close, not the same skill.
+  return (
+    candidateSkills.find((s) => canonicalTech(s) === canonicalTech(missing)) ??
+    null
+  );
+}
+
+/** The reasons and blockers the skill check gives. A missing mandatory skill blocks APPLY. */
+function skillFindings(
+  check: RequirementCheck,
+  candidateSkills: string[],
+): { reasons: string[]; blockers: string[] } {
+  const reasons: string[] = [];
+  const blockers: string[] = [];
+  const plural = (n: number) => (n === 1 ? 'skill' : 'skills');
+
+  if (check.status !== 'READ' && check.status !== 'NONE_STATED') {
+    blockers.push(
+      check.status === 'UNREADABLE'
+        ? 'the skill requirements could not be read in full'
+        : 'required skills are unknown: the skill check came back incomplete',
+    );
+    return { reasons, blockers };
+  }
+
+  const mandatory = check.status === 'READ' ? check.missingMandatory : [];
+  const optional = check.missingOptional;
+  if (check.status === 'NONE_STATED') {
+    reasons.push('the posting names no required technology');
+  } else if (mandatory.length === 0 && optional.length === 0) {
+    reasons.push('no skill gaps detected');
+  }
+  if (optional.length > 0) {
+    reasons.push(
+      `optional ${plural(optional.length)} missing: ${optional.slice(0, 4).join(', ')}${optional.length > 4 ? '…' : ''}`,
+    );
+  }
+  if (mandatory.length > 0) {
+    const gaps = mandatory.map((skill) => ({
+      skill,
+      close: closeSkill(skill, candidateSkills),
+    }));
+    const names = gaps.map((g) =>
+      g.close ? `${g.skill} (close to your ${g.close})` : g.skill,
+    );
+    const line = `required ${plural(gaps.length)} missing: ${names.join(', ')}`;
+    // A close technology does not block by itself, but it is always named.
+    const oneCloseGap =
+      gaps.every((g) => g.close) &&
+      new Set(gaps.map((g) => canonicalTech(g.skill))).size === 1;
+    (oneCloseGap ? reasons : blockers).push(line);
+  }
+  return { reasons, blockers };
+}
 
 export function decide(input: DecisionInput): Decision {
   const score = Math.round(input.opportunityScore);
@@ -77,7 +175,12 @@ export function decide(input: DecisionInput): Decision {
   if (freshness && freshness.score >= 80) reasons.push('freshly posted — early applicant advantage');
   if (company && company.score >= 70) reasons.push('solid company signals');
 
-  if (input.missingSkills.length === 0) {
+  const check = input.requirements;
+  if (check) {
+    const skills = skillFindings(check, input.candidateSkills ?? []);
+    reasons.push(...skills.reasons);
+    blockers.push(...skills.blockers);
+  } else if (input.missingSkills.length === 0) {
     reasons.push('no skill gaps detected');
   } else if (input.missingSkills.length <= LEARNABLE_GAP) {
     reasons.push(`missing only ${input.missingSkills.join(', ')} — learnable`);
@@ -88,7 +191,14 @@ export function decide(input: DecisionInput): Decision {
   // Core-stack mismatch: below-half resume match AND a wall of missing skills
   // is a different profession, not a stretch (2026-07-08 review: a React
   // Native role at 45% match with 7 gaps must not cost the user ten seconds).
-  const coreMismatch = input.resumeMatch < 50 && input.missingSkills.length >= 5;
+  // With a skill check, only mandatory gaps it verified count: the old list mixes in
+  // optional skills, so unread or incomplete requirements prove no mismatch.
+  const coreGaps = !check
+    ? input.missingSkills.length
+    : check.status === 'READ'
+      ? check.missingMandatory.length
+      : 0;
+  const coreMismatch = input.resumeMatch < 50 && coreGaps >= 5;
   if (coreMismatch) {
     blockers.push(`core stack mismatch — ${Math.round(input.resumeMatch)}% match, different specialization`);
   }
