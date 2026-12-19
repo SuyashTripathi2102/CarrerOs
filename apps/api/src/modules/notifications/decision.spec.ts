@@ -289,6 +289,59 @@ describe('decide: with the skill check', () => {
       const d = check(read(['Next.js']), { candidateSkills: undefined });
       expect(d.verdict).toBe('CONSIDER');
     });
+
+    it('MySQL is not close enough to excuse a required MongoDB', () => {
+      expect(check(read(['MongoDB']))).toMatchObject({
+        verdict: 'CONSIDER',
+        reasons: [STRONG, '⚠ required skill missing: MongoDB'],
+      });
+    });
+
+    it('MySQL still counts as close to PostgreSQL', () => {
+      expect(check(read(['PostgreSQL']))).toMatchObject({
+        verdict: 'APPLY',
+        reasons: [
+          STRONG,
+          'required skill missing: PostgreSQL (close to your MySQL)',
+        ],
+      });
+    });
+  });
+
+  describe('skillHold says whether the skill check held the job back', () => {
+    it.each([
+      ['a missing required skill', read(['Java'])],
+      ['two close gaps', read(['Next.js', 'TypeScript'])],
+      ['unreadable requirements', { status: 'UNREADABLE' } as const],
+      ['fields left out', { status: 'FIELDS_MISSING' } as const],
+    ])('held: %s', (_why, requirements: RequirementCheck) => {
+      expect(check(requirements).skillHold).toBe(true);
+    });
+
+    it.each([
+      ['nothing missing', read([])],
+      ['one close gap', read(['Next.js'])],
+      ['only optional skills', read([], ['Docker', 'Helm'])],
+      [
+        'no required technology',
+        { status: 'NONE_STATED', missingOptional: [] } as const,
+      ],
+    ])('not held: %s', (_why, requirements: RequirementCheck) => {
+      expect(check(requirements).skillHold).toBe(false);
+    });
+
+    it('a low score with nothing missing is not a skill hold', () => {
+      expect(check(read([]), { opportunityScore: 70 })).toMatchObject({
+        verdict: 'CONSIDER',
+        skillHold: false,
+      });
+    });
+
+    it('without a skill check there is no such field', () => {
+      expect(
+        'skillHold' in decide(input({ missingSkills: ['a', 'b', 'c', 'd'] })),
+      ).toBe(false);
+    });
   });
 
   describe('incomplete data is not complete data', () => {

@@ -63,6 +63,8 @@ export interface Decision {
   /** e.g. "✅ APPLY" */
   action: string;
   reasons: string[];
+  /** Only with a skill check: true when the check kept the job from APPLY. */
+  skillHold?: boolean;
 }
 
 const LEARNABLE_GAP = 3; // ≤ this many missing skills reads as "learnable"
@@ -71,6 +73,14 @@ const LEARNABLE_GAP = 3; // ≤ this many missing skills reads as "learnable"
 // explains it use the same two numbers, so the text cannot drift from the rule.
 const APPLY_MIN_SCORE = 75;
 const CONSIDER_MIN_SCORE = 60;
+
+/**
+ * Pairs the closeness table keeps for the role gate's half credit, but that are too far apart to
+ * excuse a missing required skill: a relational database does not prepare you for MongoDB.
+ */
+const NOT_CLOSE_FOR_DECISIONS: Record<string, string[]> = {
+  mongodb: ['mysql'],
+};
 
 /**
  * The candidate's skill that the existing tables tie to a missing one, or null. No new
@@ -87,7 +97,12 @@ function closeSkill(missing: string, candidateSkills: string[]): string | null {
     job,
     candidateSkills,
   );
-  if (strong.length === 0) return transferable[0]?.via ?? null;
+  if (strong.length === 0) {
+    const via = transferable[0]?.via;
+    if (!via) return null;
+    const far = NOT_CLOSE_FOR_DECISIONS[canonicalTech(missing) ?? ''] ?? [];
+    return far.includes(canonicalTech(via) ?? '') ? null : via;
+  }
   // One token for both names, e.g. Django and Python: close, not the same skill.
   return (
     candidateSkills.find((s) => canonicalTech(s) === canonicalTech(missing)) ??
@@ -176,10 +191,12 @@ export function decide(input: DecisionInput): Decision {
   if (company && company.score >= 70) reasons.push('solid company signals');
 
   const check = input.requirements;
+  let skillHold: boolean | undefined;
   if (check) {
     const skills = skillFindings(check, input.candidateSkills ?? []);
     reasons.push(...skills.reasons);
     blockers.push(...skills.blockers);
+    skillHold = skills.blockers.length > 0;
   } else if (input.missingSkills.length === 0) {
     reasons.push('no skill gaps detected');
   } else if (input.missingSkills.length <= LEARNABLE_GAP) {
@@ -286,6 +303,7 @@ export function decide(input: DecisionInput): Decision {
     banner: `${tierEmoji} ${score}/100`,
     action,
     reasons: [...scoreReasons, ...reasons, ...blockers.map((b) => `⚠ ${b}`)],
+    ...(skillHold === undefined ? {} : { skillHold }),
   };
 }
 

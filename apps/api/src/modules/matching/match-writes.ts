@@ -2,6 +2,7 @@ import type { Logger } from '@nestjs/common';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { recordCorrectionIfOwed } from '../notifications/alert-corrections';
+import type { RequirementCheck } from '../notifications/decision';
 import { rowIsNotBinding } from './binding-decision.sql';
 import { PIPELINE_DECISION_VERSION } from './pipeline-version';
 
@@ -72,6 +73,8 @@ function failed(err: unknown): WriteOutcome {
 /**
  * Store one job's LLM scores. The existing row is overwritten only while it holds no binding
  * decision; scoredOnRevision records the profile revision the scores were computed from.
+ * requirementCheck (C3a) is written with the scores, under the same guard. Scoring always passes
+ * one; without it the row stores NULL, the mark of a score from before C3a.
  */
 export async function writeScores(
   db: Db,
@@ -85,8 +88,12 @@ export async function writeScores(
     experienceScore: number;
     missingSkills: string[];
     reasoning: string | null;
+    requirementCheck?: RequirementCheck;
   },
 ): Promise<WriteOutcome> {
+  const check = input.requirementCheck
+    ? JSON.stringify(input.requirementCheck)
+    : null;
   try {
     return await db.$transaction(
       async (tx): Promise<WriteOutcome> => {
@@ -97,12 +104,12 @@ export async function writeScores(
           INSERT INTO job_matches AS m (
             id, "userId", "jobId", "resumeVersionId",
             "overallScore", "technicalScore", "experienceScore", "missingSkills", reasoning,
-            "scoredOnRevision"
+            "requirementCheck", "scoredOnRevision"
           ) VALUES (
             ${randomUUID()}, ${input.userId}, ${input.jobId}, ${input.resumeVersionId},
             ${input.overallScore}, ${input.technicalScore}, ${input.experienceScore},
             ${input.missingSkills}::text[], ${input.reasoning},
-            ${cur}
+            ${check}::jsonb, ${cur}
           )
           ON CONFLICT ("userId", "jobId", "resumeVersionId") DO UPDATE SET
             "overallScore" = EXCLUDED."overallScore",
@@ -110,6 +117,7 @@ export async function writeScores(
             "experienceScore" = EXCLUDED."experienceScore",
             "missingSkills" = EXCLUDED."missingSkills",
             reasoning = EXCLUDED.reasoning,
+            "requirementCheck" = EXCLUDED."requirementCheck",
             "scoredOnRevision" = EXCLUDED."scoredOnRevision"
           WHERE ${rowIsNotBinding(cur)}
           RETURNING m.id`;

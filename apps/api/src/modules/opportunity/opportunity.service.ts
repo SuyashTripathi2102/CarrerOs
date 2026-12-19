@@ -3,6 +3,7 @@ import { HiringTrend, JobStatus, Prisma } from '@prisma/client';
 import { createHash } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { decide } from '../notifications/decision';
+import { storedRequirementCheck } from '../matching/requirement-check';
 import {
   recordCorrectionIfOwed,
   type CorrectionCause,
@@ -319,11 +320,8 @@ export class OpportunityService {
 
     // The canonical decision, computed once and stored. Role eligibility comes
     // from the JD classification and no score module can overturn it.
-    const elig = await this.eligibilityFor(
-      tx,
-      match.jobId,
-      match.resumeVersionId,
-    );
+    const profile = await this.profileOf(tx, match.resumeVersionId);
+    const elig = await this.eligibilityFor(tx, match.jobId, profile);
     const ageDays = Math.floor(
       (Date.now() - (match.job.postedAt ?? match.job.firstSeenAt).getTime()) / 86_400_000,
     );
@@ -337,6 +335,9 @@ export class OpportunityService {
       ageDays,
       evergreen: isEvergreen(tier),
       activelyHiring: (match.job.company.intelligence?.activeJobs ?? 0) >= 3,
+      // C3a: the skill check stored with these scores; undefined for a score from before C3a.
+      requirements: storedRequirementCheck(match.requirementCheck),
+      candidateSkills: profile.skills,
     });
 
     await tx.jobMatch.update({
@@ -361,6 +362,7 @@ export class OpportunityService {
               resumeFit: match.overallScore,
               fit: elig.fit,
               capsAtConsider: elig.capsAtConsider,
+              skillHold: decision.skillHold === true,
             })
           : 'SKIP',
         decisionVersion: PIPELINE_DECISION_VERSION,
@@ -382,21 +384,13 @@ export class OpportunityService {
   }
 
   /**
-   * Role eligibility for this user, derived from the job's stored objective
-   * classification. An unclassified job is never eligible: a job CareerOS has
-   * not read cannot be recommended.
+   * The years and the confirmed skills of the match's OWN resume version: the profile both the
+   * role gate and the skill check (C3a) judge against.
    */
-  private async eligibilityFor(
+  private async profileOf(
     tx: Prisma.TransactionClient,
-    jobId: string,
     resumeVersionId: string,
-  ): Promise<Eligibility | null> {
-    const c = await tx.jobClassification.findFirst({
-      where: { jobId },
-      orderBy: { classifierVersion: 'desc' },
-    });
-    if (!c) return null;
-
+  ): Promise<{ years: number; skills: string[] | undefined }> {
     // The match's OWN resume version, by id. This read "the newest activated version" until
     // 2026-11-25, so a decision for a v1 match made after v2 was activated used v2's skills and
     // years. Read inside the decision transaction, after the revision gate, so it is the profile
@@ -418,6 +412,24 @@ export class OpportunityService {
     // not a stack hardcoded in this file.
     const skills =
       confirmed?.skills ?? parsed?.structured?.skills?.map((s) => s.name) ?? undefined;
+    return { years, skills };
+  }
+
+  /**
+   * Role eligibility for this user, derived from the job's stored objective
+   * classification. An unclassified job is never eligible: a job CareerOS has
+   * not read cannot be recommended.
+   */
+  private async eligibilityFor(
+    tx: Prisma.TransactionClient,
+    jobId: string,
+    profile: { years: number; skills: string[] | undefined },
+  ): Promise<Eligibility | null> {
+    const c = await tx.jobClassification.findFirst({
+      where: { jobId },
+      orderBy: { classifierVersion: 'desc' },
+    });
+    if (!c) return null;
 
     return eligibility(
       {
@@ -436,7 +448,11 @@ export class OpportunityService {
         nonDevelopmentEvidence: c.nonDevelopmentEvidence,
         classificationReason: c.classificationReason,
       },
-      { ...DEFAULT_ROLE_PROFILE, yearsExperience: Math.round(years), skills },
+      {
+        ...DEFAULT_ROLE_PROFILE,
+        yearsExperience: Math.round(profile.years),
+        skills: profile.skills,
+      },
     );
   }
 

@@ -500,6 +500,11 @@ model JobMatch {
   missingSkills   String[] @default([])
   reasoning       String? // LLM explanation shown in the dashboard
 
+  // C3a: the skill check from the same scoring answer, written with the scores (READ |
+  // NONE_STATED | UNREADABLE | FIELDS_MISSING, with its lists). NULL only on rows scored before
+  // C3a: decide() keeps the old missing-skills rule for those.
+  requirementCheck Json?
+
   // ── Opportunity Score (Phase C) ──
   opportunityScore Float? // 0-100 combined from scoreBreakdown modules
   scoreBreakdown   Json? // [{module, score, weight, reason}] — explainability

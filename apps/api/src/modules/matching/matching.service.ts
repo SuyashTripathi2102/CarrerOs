@@ -29,6 +29,7 @@ import {
 } from './role-classification';
 import type { JobClassification } from './role-classification';
 import { evidenceOf, isClassificationStale } from './classification-evidence';
+import { SCORE_JD_CHARS, readRequirements } from './requirement-check';
 import { atsKeywordAudit } from './ats-keywords';
 import { opportunityScore, type HiringTrend } from './opportunity-score';
 import { SourceTrustService } from '../source-trust/source-trust.service';
@@ -49,6 +50,8 @@ interface JobScore {
   technicalScore: number;
   experienceScore: number;
   missingSkills: string[];
+  /** C3a: what the posting requires. Read by readRequirements(), never trusted as typed. */
+  requirements?: unknown;
   reasoning: string;
 }
 
@@ -1263,7 +1266,14 @@ export class MatchingService {
         continue;
       }
 
+      const descriptionChars = new Map(
+        batch.map((b) => [b.id, b.description.length]),
+      );
       for (const s of scores) {
+        const req = readRequirements(
+          s.requirements,
+          descriptionChars.get(s.jobId) ?? Number.POSITIVE_INFINITY,
+        );
         // Keyed on the resume version: re-running for the same version is idempotent, a new
         // version writes a new row beside the old one. Through the write-time guard: scores never
         // land on a row another path has decided meanwhile, or for a profile that changed after
@@ -1276,8 +1286,9 @@ export class MatchingService {
           overallScore: s.overallScore,
           technicalScore: s.technicalScore,
           experienceScore: s.experienceScore,
-          missingSkills: s.missingSkills,
+          missingSkills: req.missingSkills ?? s.missingSkills,
           reasoning: s.reasoning,
+          requirementCheck: req.check,
         });
         if (outcome.written) {
           matchIds.push(outcome.id);
@@ -1819,16 +1830,25 @@ ${jobs
   .map(
     (j, i) => `--- JOB ${i + 1} (id: ${j.id}) ---
 ${j.title}
-${j.description.slice(0, 4_000)}`,
+${j.description.slice(0, SCORE_JD_CHARS)}`,
   )
   .join('\n\n')}
 
 For EACH job return: overallScore, technicalScore, experienceScore (0-100 integers, be honest —
 seniority mismatches and missing core requirements should hurt the score), missingSkills
-(candidate lacks but job needs, lowercase), reasoning (2-3 frank sentences: why this fits or
-doesn't, addressed to the candidate as "you").
+(candidate lacks but job needs, lowercase), requirements (below), reasoning (2-3 frank sentences:
+why this fits or doesn't, addressed to the candidate as "you").
 
-Return JSON: {"scores":[{"jobId":string,"overallScore":number,"technicalScore":number,"experienceScore":number,"missingSkills":[string],"reasoning":string}]}`;
+requirements: the technologies the posting asks for (languages, frameworks, databases and
+platforms, not practices such as unit testing or Agile):
+- readable: false if the posting's requirements are missing, cut off or cannot be read
+- mandatoryStated: true if the posting names at least one technology as required
+- missingMandatory: required technologies the candidate lacks, named as the posting names them.
+  A choice such as "one of X, Y or Z" is met when the candidate has any one of them.
+- missingOptional: technologies the posting calls preferred, a plus or nice to have, that the
+  candidate lacks
+
+Return JSON: {"scores":[{"jobId":string,"overallScore":number,"technicalScore":number,"experienceScore":number,"missingSkills":[string],"requirements":{"readable":boolean,"mandatoryStated":boolean,"missingMandatory":[string],"missingOptional":[string]},"reasoning":string}]}`;
 
     const res = await this.llm.generateJson<{ scores: JobScore[] }>(prompt);
     const valid = new Set(jobs.map((j) => j.id));
