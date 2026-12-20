@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useParams } from 'next/navigation';
 import { apiGet, apiPost } from '../../../lib/api';
+import { FreshnessBadge } from '../../../components/freshness-badge';
 
 interface JobDetail {
   id: string;
@@ -19,6 +20,9 @@ interface JobDetail {
   firstSeenAt: string;
   company: { name: string; website: string | null; careerPageUrl: string | null; atsProvider: string };
   skills: { skill: { name: string } }[];
+  /** From the API (job-freshness.ts); absent from older responses. */
+  freshness?: string | null;
+  lastSeenLabel?: string | null;
 }
 
 interface Transferable {
@@ -356,6 +360,9 @@ export default function JobPage() {
           {ageDays <= 0 ? '🔥 Posted today' : `Posted ${ageDays}d ago`} · 💰 {salary}
           {experience ? ` · 🧭 ${experience}` : ''}
         </p>
+        <div className="mt-2">
+          <FreshnessBadge freshness={job.freshness} lastSeenLabel={job.lastSeenLabel} />
+        </div>
       </header>
 
       {/* CAREER DIRECTION — a foreign ecosystem, and the standing preference. */}

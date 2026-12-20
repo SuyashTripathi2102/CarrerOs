@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { apiGet, apiPost } from '@/lib/api';
+import { FreshnessBadge } from '@/components/freshness-badge';
 
 /**
  * Fire-and-forget outcome logging — never blocks navigation, never throws.
@@ -51,6 +52,8 @@ interface Job {
   factors: Factor[];
   watched: boolean;
   referral: 'CONTACTED' | 'FOUND' | 'NONE';
+  /** From the API (job-freshness.ts); absent from older responses. The feed has no last-seen label. */
+  freshness?: string | null;
 }
 interface Browse {
   resumeReady: boolean;
@@ -207,6 +210,7 @@ export default function BrowsePage() {
                       </span>
                     )
                   )}
+                  <FreshnessBadge freshness={j.freshness} />
                   {j.applied && (
                     <span className="flex-none rounded border border-neutral-700 px-1.5 py-0.5 text-[10px] text-neutral-400">
                       applied
