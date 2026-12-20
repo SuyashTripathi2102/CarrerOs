@@ -113,43 +113,54 @@ export function attachCrawlFailureRecorder(
   return worker;
 }
 
+/**
+ * One crawl of one company: walk its board, then hand the API the jobs AND
+ * whether the walk saw the whole board. The API retires absent jobs only after
+ * a complete walk. Exported so a test can drive the exact production path
+ * without BullMQ; `adapters` is injectable for the same reason.
+ */
+export async function crawlCompany(
+  api: Pick<ApiClient, 'syncCompanyJobs'>,
+  data: CrawlCompanyJobData,
+  adapters: Record<string, AtsAdapter> = ADAPTERS,
+) {
+  const { companyId, companyName, atsProvider, atsIdentifier } = data;
+  const adapter = adapters[atsProvider];
+  if (!adapter) throw new Error(`No adapter for ATS provider ${atsProvider}`);
+
+  // An adapter that can walk off the end of a board reports whether it saw
+  // all of it. One that cannot paginate always sees the whole board, so the
+  // absence of fetchBoard is a genuine "complete", not an unknown.
+  const board = adapter.fetchBoard
+    ? await adapter.fetchBoard(atsIdentifier)
+    : {
+        jobs: await adapter.fetchJobs(atsIdentifier),
+        complete: true as const,
+      };
+  if (!board.complete) {
+    console.warn(
+      `[crawl-company] ${companyName}: PARTIAL board (${board.reason ?? 'unknown'}) — ` +
+        `ingesting ${board.jobs.length} jobs, retiring nothing`,
+    );
+  }
+  const result = await api.syncCompanyJobs(
+    companyId,
+    adapter.source,
+    board.jobs,
+    board.complete,
+  );
+  console.log(
+    `[crawl-company] ${companyName}: found=${result.found} new=${result.created} removed=${result.removed}`,
+  );
+  return result;
+}
+
 export function startCrawlCompanyWorker(
   api: ApiClient,
 ): Worker<CrawlCompanyJobData> {
   const worker = new Worker<CrawlCompanyJobData>(
     QueueNames.CRAWL_COMPANY,
-    async (job: Job<CrawlCompanyJobData>) => {
-      const { companyId, companyName, atsProvider, atsIdentifier } = job.data;
-      const adapter = ADAPTERS[atsProvider];
-      if (!adapter)
-        throw new Error(`No adapter for ATS provider ${atsProvider}`);
-
-      // An adapter that can walk off the end of a board reports whether it saw
-      // all of it. One that cannot paginate always sees the whole board, so the
-      // absence of fetchBoard is a genuine "complete", not an unknown.
-      const board = adapter.fetchBoard
-        ? await adapter.fetchBoard(atsIdentifier)
-        : {
-            jobs: await adapter.fetchJobs(atsIdentifier),
-            complete: true as const,
-          };
-      if (!board.complete) {
-        console.warn(
-          `[crawl-company] ${companyName}: PARTIAL board (${board.reason ?? 'unknown'}) — ` +
-            `ingesting ${board.jobs.length} jobs, retiring nothing`,
-        );
-      }
-      const result = await api.syncCompanyJobs(
-        companyId,
-        adapter.source,
-        board.jobs,
-        board.complete,
-      );
-      console.log(
-        `[crawl-company] ${companyName}: found=${result.found} new=${result.created} removed=${result.removed}`,
-      );
-      return result;
-    },
+    (job: Job<CrawlCompanyJobData>) => crawlCompany(api, job.data),
     {
       connection: createRedisConnection(),
       // Parallel companies, but gentle on any single ATS host. Tuned down via
