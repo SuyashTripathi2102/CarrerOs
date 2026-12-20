@@ -1,8 +1,9 @@
 import { Module } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
+import { ConfigModule, ConfigService } from '@nestjs/config';
 import { APP_GUARD } from '@nestjs/core';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { AppController } from './app.controller';
+import { throttlerOptions } from './common/throttle';
 import { AppService } from './app.service';
 import { PrismaModule } from './prisma/prisma.module';
 import { AdminModule } from './modules/admin/admin.module';
@@ -36,8 +37,12 @@ import { UsersModule } from './modules/users/users.module';
       isGlobal: true,
       envFilePath: ['.env'],
     }),
-    // Global default: 100 requests/min per IP. Auth routes override stricter.
-    ThrottlerModule.forRoot([{ ttl: 60_000, limit: 100 }]),
+    // Global default: 100 requests/min per IP; auth routes override it stricter. Internal calls
+    // with the valid service token are exempt (see throttle.ts).
+    ThrottlerModule.forRootAsync({
+      inject: [ConfigService],
+      useFactory: throttlerOptions,
+    }),
     PrismaModule,
     StorageModule,
     AdminModule,
