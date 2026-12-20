@@ -35,9 +35,11 @@ interface ReconcileReport {
 }
 
 interface Response {
-  status: 'complete' | 'running' | 'not-activated' | 'failed';
+  status: 'complete' | 'running' | 'not-activated' | 'failed' | 'waiting';
   reconciledAt: string | null;
   error: string | null;
+  /** Why the re-score was refused before it started: no AI budget. Nothing failed. */
+  waiting: string | null;
   report: ReconcileReport | null;
 }
 
@@ -104,6 +106,31 @@ export default function Changes({ params }: { params: Promise<{ versionId: strin
           className="mt-4 rounded-lg bg-neutral-100 px-4 py-2 text-sm font-medium text-neutral-950 disabled:opacity-50"
         >
           {retrying ? 'Restarting…' : 'Retry re-scoring'}
+        </button>
+      </Shell>
+    );
+  }
+
+  if (data.status === 'waiting') {
+    return (
+      <Shell>
+        <h1 className="text-2xl font-semibold tracking-tight">Re-scoring is waiting for AI budget</h1>
+        <p className="mt-2 text-sm text-neutral-400">
+          Your resume is active, but no job has been re-scored against it yet.
+        </p>
+        <p className="mt-4 rounded-lg border border-amber-900 bg-amber-950/40 p-3 text-sm text-amber-300">
+          {data.waiting}
+        </p>
+        <p className="mt-4 text-sm text-neutral-400">
+          Once AI budget is available, CareerOS scores jobs against this resume on its regular
+          schedule, and you can try this re-score again.
+        </p>
+        <button
+          onClick={() => void retry()}
+          disabled={retrying}
+          className="mt-4 rounded-lg bg-neutral-100 px-4 py-2 text-sm font-medium text-neutral-950 disabled:opacity-50"
+        >
+          {retrying ? 'Restarting…' : 'Try again'}
         </button>
       </Shell>
     );

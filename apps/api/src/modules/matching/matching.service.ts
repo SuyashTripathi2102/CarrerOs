@@ -190,6 +190,13 @@ function emptyReconcileReport(): ReconcileReport {
   };
 }
 
+/**
+ * reconcileForUser's budget check refused the whole run before it started: nothing was read,
+ * scored or written. Still an AiSpendBlockedError (an HTTP 503 with the reason) wherever it was one.
+ * Resume activation records it as waiting for AI budget, not as a failure.
+ */
+export class ReconcileNotStartedError extends AiSpendBlockedError {}
+
 @Injectable()
 export class MatchingService {
   private readonly logger = new Logger(MatchingService.name);
@@ -569,8 +576,9 @@ export class MatchingService {
   async reconcileForUser(userId: string, cap = 60): Promise<ReconcileReport> {
     // Resume activation reaches this directly, not through reconcileAll, and
     // re-scores up to 400 jobs: it must not start once the day's budget is spent.
+    // A refusal later in the run is not this one: the scoring loop counts the rest as failures.
     const exhausted = await this.budgetExhausted();
-    if (exhausted) throw new AiSpendBlockedError(exhausted);
+    if (exhausted) throw new ReconcileNotStartedError(exhausted);
 
     // The profile and its revision, read together. A resume version is not a profile:
     // correcting the skills on version 2 raises its revision, which re-opens version 2's

@@ -255,9 +255,8 @@ export default function ReviewProfile({ params }: { params: Promise<{ versionId:
       <Shell>
         <h1 className="text-2xl font-semibold tracking-tight">Resume activated</h1>
         <p className="mt-2 text-sm text-neutral-400">
-          Every actionable job is being re-scored against this resume. It takes a few minutes —
-          around 300 jobs at a paced rate. Jobs you were already told about will not be re-sent
-          unless a job moved up to APPLY.
+          CareerOS re-scores every actionable job against this resume while AI budget is available.
+          Jobs you were already told about will not be re-sent unless a job moved up to APPLY.
         </p>
         <a
           href={`/resumes/${versionId}/changes`}
@@ -470,8 +469,8 @@ export default function ReviewProfile({ params }: { params: Promise<{ versionId:
         </button>
       </div>
       <p className="mt-2 text-[11px] text-neutral-600">
-        Activating re-scores every actionable job against this resume and keeps the old scores for
-        comparison.
+        Activating re-scores every actionable job against this resume while AI budget is available,
+        and keeps the old scores for comparison.
       </p>
     </Shell>
   );

@@ -3,7 +3,10 @@ import { forwardRef, Inject, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { Job } from 'bullmq';
 import { PrismaService } from '../../prisma/prisma.service';
-import { MatchingService } from '../matching/matching.service';
+import {
+  MatchingService,
+  ReconcileNotStartedError,
+} from '../matching/matching.service';
 import { ResumeIntelligenceService } from './resume-intelligence.service';
 
 export const PARSE_RESUME_QUEUE = 'parse-resume';
@@ -69,15 +72,26 @@ export class ResumesProcessor extends WorkerHost {
       });
       return report;
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      // Refused before it started, for want of AI budget: nothing was scored and nothing failed.
+      // Recorded as waiting, with the reason, and the job ends normally. Any other error, an AI
+      // refusal later in the run included, is a failure, as before.
+      const waiting = err instanceof ReconcileNotStartedError;
+      const text = err instanceof Error ? err.message : String(err);
+      const message = text.slice(0, 500);
       await this.prisma.resumeVersion.update({
         where: { id: resumeVersionId },
         data: {
           reconciledAt: new Date(),
-          reconcileReport: { error: message.slice(0, 500) } as Prisma.InputJsonValue,
+          reconcileReport: (waiting
+            ? { waiting: message }
+            : { error: message }) as Prisma.InputJsonValue,
         },
       });
-      throw err;
+      if (!waiting) throw err;
+      this.logger.warn(
+        `Reconcile of resume ${resumeVersionId} is waiting: ${message}`,
+      );
+      return { waiting: message };
     }
   }
 }
