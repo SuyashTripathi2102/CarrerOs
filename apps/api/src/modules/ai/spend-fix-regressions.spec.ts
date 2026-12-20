@@ -159,6 +159,7 @@ describe('W3 fix regressions', () => {
     });
 
     it('a multi-request embedding is checked before every request, not once', async () => {
+      jest.spyOn(Date, 'now').mockReturnValue(DURING_CREDIT);
       // Room for one 4,000-character text ($0.00015) but not two.
       const usage = usageService(1.25 - 0.0002);
       const fetchMock = jest.fn(() => embedding());
