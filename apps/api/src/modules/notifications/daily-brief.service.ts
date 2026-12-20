@@ -13,6 +13,7 @@ import {
 } from '../internal/retirement-guard';
 import { activeVersionSql, notActedOnSql } from '../matching/active-resume.sql';
 import { locationTags } from '../matching/location-filter';
+import { recommendationState } from '../matching/matching.service';
 import { opportunityScore, type HiringTrend } from '../matching/opportunity-score';
 import { TelegramChannel, TelegramSendError } from './channels';
 import {
@@ -662,6 +663,9 @@ export class DailyBriefService {
         ref_found: boolean;
         watched: boolean;
         hiring_trend: string | null;
+        verdict: string | null;
+        verdict_code: string | null;
+        decided_at: Date | null;
       }>
     >`
       SELECT j.id AS "jobId", j.title, c.name AS company, j.location,
@@ -671,12 +675,16 @@ export class DailyBriefService {
              COALESCE(ref.contacted, false) AS ref_contacted,
              COALESCE(ref.found, false) AS ref_found,
              (cw.id IS NOT NULL) AS watched,
-             ci."hiringTrend" AS hiring_trend
+             ci."hiringTrend" AS hiring_trend,
+             m.verdict, m."verdictCode" AS verdict_code, m."decidedAt" AS decided_at
       FROM job_embeddings je
       JOIN jobs j ON j.id = je."jobId" AND j.status = 'ACTIVE'
       JOIN companies c ON c.id = j."companyId"
       CROSS JOIN (SELECT vector FROM resume_embeddings WHERE "resumeVersionId" = ${versionId}) re
       LEFT JOIN applications a ON a."jobId" = j.id AND a."userId" = ${userId}
+      -- This user's decision for the active version, as Browse joins it.
+      LEFT JOIN job_matches m
+        ON m."jobId" = j.id AND m."userId" = ${userId} AND m."resumeVersionId" = ${versionId}
       LEFT JOIN LATERAL (
         SELECT bool_or(rc.status IN ('CONTACTED', 'REPLIED')) AS contacted, count(*) > 0 AS found
         FROM referral_contacts rc WHERE rc."userId" = ${userId} AND rc."companyName" = c.name
@@ -691,8 +699,13 @@ export class DailyBriefService {
       LIMIT 60
     `;
 
+    // Browse's own rule: a job this user's decision refused (a gate refusal or a SKIP) is never a
+    // pick. Undecided and NEEDS_REVIEW jobs stay, as they do in Browse.
+    const refused = (r: (typeof rows)[number]) =>
+      recommendationState(r.verdict, r.verdict_code, r.decided_at) ===
+      'REFUSED';
     return rows
-      .filter((r) => !r.applied)
+      .filter((r) => !r.applied && !refused(r))
       .map((r) => {
         const ageDays = Math.floor((Date.now() - new Date(r.firstSeenAt).getTime()) / 86_400_000);
         const opp = opportunityScore({
