@@ -55,6 +55,7 @@ const ROUTES: [method: string, path: string, cls: Class, ownership?: string][] =
     ['POST', '/internal/ats-conflicts/resolve', 'internal'],
     ['POST', '/internal/boards/failed', 'internal'],
     ['POST', '/internal/boards/ingest', 'internal'],
+    ['POST', '/internal/companies/:id/crawl-failed', 'internal'],
     ['POST', '/internal/companies/:id/jobs/sync', 'internal'],
     ['GET', '/internal/companies/due', 'internal'],
     ['POST', '/internal/company-identity/backfill-tokens', 'internal'],
@@ -326,7 +327,7 @@ describe('route inventory (W8)', () => {
     ROUTES.map(([m, p, c, o]) => [key(m, p), { cls: c, ownership: o }]),
   );
 
-  it('finds every route of the API once: 112, or 111 without W5', () => {
+  it('finds every route of the API once: 113, or 112 without W5', () => {
     const present =
       ROUTES.length -
       [...ELSEWHERE.keys()].filter(
@@ -349,12 +350,12 @@ describe('route inventory (W8)', () => {
     expect({ unclassified, stale }).toEqual({ unclassified: [], stale: [] });
   });
 
-  it('counts 7 public, 26 internal, 16 admin, 8 catalogue and 55 own routes', () => {
+  it('counts 7 public, 27 internal, 16 admin, 8 catalogue and 55 own routes', () => {
     const counts: Record<string, number> = {};
     for (const [, , cls] of ROUTES) counts[cls] = (counts[cls] ?? 0) + 1;
     expect(counts).toEqual({
       public: 7,
-      internal: 26,
+      internal: 27,
       admin: 16,
       catalogue: 8,
       own: 55,

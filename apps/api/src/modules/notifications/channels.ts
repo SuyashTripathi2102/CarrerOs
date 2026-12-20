@@ -42,7 +42,8 @@ export const TELEGRAM_TIMEOUT_MS = 15_000;
  *                 deliberately, not just this alert.
  *   rate-limited  429; Telegram says when to try again.
  *   server        5xx. Telegram failed while handling the request; whether it
- *                 took the message first is not known, so it may have arrived.
+ *                 took the message first is not known, so it may have arrived
+ *                 (a job alert records it UNKNOWN and never re-sends it: D7).
  *   not-sent      the connection never opened (DNS, refused, unreachable), so the
  *                 message cannot have arrived.
  *   ambiguous     the request may have reached Telegram and its reply was lost

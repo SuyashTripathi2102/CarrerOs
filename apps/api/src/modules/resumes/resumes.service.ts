@@ -409,9 +409,13 @@ export class ResumesService {
         confirmedProfile: profile as unknown as Prisma.InputJsonValue,
         skillProvenance: origins as unknown as Prisma.InputJsonValue,
         manuallyAddedSkills,
-        // Every match decided before this instant is now stale. Reconciliation
-        // reads it; without it, a corrected profile changes no score.
         profileUpdatedAt: new Date(),
+        // Every decision made on the previous revision is now stale: a decision
+        // is binding only while its decidedOnRevision equals this. Raised in SQL
+        // (`"profileRevision" + 1`, evaluated on the newest row under its lock),
+        // so two concurrent saves raise it twice. A database trigger refuses any
+        // update that changes the profile without this (migration 20261125120000).
+        profileRevision: { increment: 1 },
       },
     });
 
@@ -468,19 +472,29 @@ export class ResumesService {
   /** The stored before/after report, once background reconciliation finishes. */
   async reconcileReport(userId: string, resumeVersionId: string) {
     const version = await this.ownedVersion(userId, resumeVersionId);
-    const report = version.reconcileReport as { error?: string } | null;
+    const report = version.reconcileReport as {
+      error?: string;
+      waiting?: unknown;
+    } | null;
     const failed = !!report?.error;
+    // Refused before it started, for want of AI budget (the reconcile job records why): no job was
+    // re-scored, and nothing failed.
+    const waiting =
+      !failed && typeof report?.waiting === 'string' ? report.waiting : null;
     return {
       status: failed
         ? 'failed'
-        : version.reconciledAt
-          ? 'complete'
-          : version.activatedAt
-            ? 'running'
-            : 'not-activated',
+        : waiting !== null
+          ? 'waiting'
+          : version.reconciledAt
+            ? 'complete'
+            : version.activatedAt
+              ? 'running'
+              : 'not-activated',
       reconciledAt: version.reconciledAt,
       error: report?.error ?? null,
-      report: failed ? null : version.reconcileReport,
+      waiting,
+      report: failed || waiting !== null ? null : version.reconcileReport,
     };
   }
 

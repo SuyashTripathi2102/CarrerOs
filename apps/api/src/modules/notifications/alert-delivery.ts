@@ -18,10 +18,10 @@ import type { TelegramFailure } from './channels';
  *   FAILED   never sent automatically again: refused for good, or out of
  *            attempts. The alert stays visible in-app.
  *   UNKNOWN  a send went out and its outcome is unknown (timeout, connection
- *            lost, process stopped mid-send). Never re-sent automatically: the
- *            alert is still in-app and in the morning brief, and a second push
- *            of an alert that did arrive is the failure this record exists to
- *            prevent.
+ *            lost, process stopped mid-send, or Telegram answered 5xx). Never
+ *            re-sent automatically: the alert is still in-app and in the morning
+ *            brief, and a second push of an alert that did arrive is the failure
+ *            this record exists to prevent.
  */
 export const DELIVERY_STATUSES = [
   'QUEUED',
@@ -265,7 +265,11 @@ export function afterSend(
   switch (outcome.failure) {
     case 'rejected':
       return { ...base, status: 'FAILED', attempts, lastError };
+    // A 5xx is handled like a timeout (D7, 2026-11-26): it does not say whether
+    // Telegram took the message before it failed, and sendMessage has no
+    // idempotency key, so a resend can deliver it twice. It may have arrived.
     case 'ambiguous':
+    case 'server':
       return { ...base, status: 'UNKNOWN', attempts, lastError };
     case 'config':
       // Not the alert's fault and not counted: it waits for the configuration
@@ -278,7 +282,6 @@ export function afterSend(
         nextAttemptAt: retryAt(CONFIG_RETRY_DELAY_MS),
       };
     case 'rate-limited':
-    case 'server':
     case 'not-sent': {
       if (attempts >= MAX_ATTEMPTS) {
         return {

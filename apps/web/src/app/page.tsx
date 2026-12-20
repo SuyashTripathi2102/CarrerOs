@@ -239,7 +239,7 @@ export default function MissionControl() {
         <DecisionCard count={decisions.applyNow} label="Apply now" href="#apply-now" tone="apply" />
         <DecisionCard
           count={decisions.worthApplying}
-          label="Worth applying"
+          label="Worth a look"
           href="#worth-applying"
           tone="consider"
         />
@@ -268,7 +268,7 @@ export default function MissionControl() {
             <p className="rounded-xl border border-neutral-800 bg-neutral-900/60 p-4 text-sm text-neutral-400">
               Nothing clears the apply-now bar right now — it stays high on purpose. Check{' '}
               <a href="#worth-applying" className="underline underline-offset-2">
-                Worth applying
+                Worth a look
               </a>
               .
             </p>
@@ -282,9 +282,9 @@ export default function MissionControl() {
       {brief.worthALook.length > 0 && (
         <section id="worth-applying" className="mt-8 scroll-mt-4">
           <h2 className="flex items-center gap-2 text-lg font-semibold">
-            🟡 Worth applying
+            🟡 Worth a look
             <span className="text-sm font-normal text-neutral-500">
-              a stretch, but genuinely yours
+              Evaluated, with something to check.
             </span>
           </h2>
           <div className="mt-3 space-y-2">

@@ -146,3 +146,22 @@ describe('Job detail: deciding on one job', () => {
     expect(await screen.findByText('Error: API 404')).toBeInTheDocument();
   });
 });
+
+describe('Job detail: a CONSIDER says what the stored action label says', () => {
+  const consider = (action: string | null) =>
+    detail({ verdict: { ...detail().verdict, verdict: 'CONSIDER', action } });
+
+  it.each([
+    ['WORTH_APPLYING', 'Worth applying', 'Worth applying — genuinely yours, with one thing to weigh.'],
+    ['REVIEW_FIRST', 'Review first', 'Review first — CareerOS held this back; check the flagged point before applying.'],
+    ['LOW_PRIORITY', 'Low priority', 'Low priority — a weak fit for your stack; only if something else draws you to it.'],
+    [null, 'Worth a look', 'Worth a look — check the reasons below before applying.'],
+  ])('action %s: "%s"', async (action, label, headline) => {
+    serve(consider(action));
+    render(<JobPage />);
+
+    expect(await screen.findByText(label)).toBeInTheDocument();
+    expect(screen.getByText(headline)).toBeInTheDocument();
+    if (action !== 'WORTH_APPLYING') expect(screen.queryByText(/genuinely yours/)).toBeNull();
+  });
+});

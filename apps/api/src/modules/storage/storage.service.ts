@@ -8,6 +8,11 @@ import {
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
+import {
+  HTTP_PROTOCOLS,
+  requireBucketName,
+  requireServiceUrl,
+} from '@careeros/shared';
 
 /**
  * Thin S3 wrapper — MinIO locally, any S3-compatible store in production.
@@ -20,9 +25,19 @@ export class StorageService implements OnModuleInit {
   private readonly bucket: string;
 
   constructor(config: ConfigService) {
-    this.bucket = config.get<string>('S3_BUCKET', 'careeros');
+    // No defaults: on this machine the old ones were the LIVE MinIO and bucket.
+    // Every setting is checked before the client exists (service-config.ts).
+    this.bucket = requireBucketName(
+      'S3_BUCKET',
+      config.get<string>('S3_BUCKET'),
+    );
+    const endpoint = requireServiceUrl(
+      'S3_ENDPOINT',
+      config.get<string>('S3_ENDPOINT'),
+      HTTP_PROTOCOLS,
+    );
     this.client = new S3Client({
-      endpoint: config.get<string>('S3_ENDPOINT', 'http://localhost:9000'),
+      endpoint,
       region: config.get<string>('S3_REGION', 'us-east-1'),
       credentials: {
         accessKeyId: config.getOrThrow<string>('S3_ACCESS_KEY'),

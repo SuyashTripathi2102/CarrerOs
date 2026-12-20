@@ -21,6 +21,7 @@ const PUBLIC = 'https://careeros.example.com';
 
 const baseMatch = (id = 'match-1') => ({
   id,
+  userId: 'user-1', // the match's own user, as user.id below: settle() checks it
   jobId: `job-${id}`,
   opportunityScore: 90,
   overallScore: 80,
@@ -95,8 +96,12 @@ function build(
   /* eslint-disable @typescript-eslint/require-await */
   const prisma: Record<string, unknown> = {
     $executeRaw: async () => 1,
-    // The retry query: the newest row of every alert.
-    $queryRaw: async () => {
+    // The retry query: the newest row of every alert. S4: claim() also reads its F-a/F-c
+    // decision in one statement (plan r4, 4.1); this fake's match is APPLY under the user's
+    // active version, as every match here is, so that statement answers so.
+    $queryRaw: async (query?: unknown) => {
+      if (Array.isArray(query) && query.join('?').includes('AS active'))
+        return [{ verdict: baseMatch().verdict, active: true }];
       const newest = new Map<unknown, Row>();
       for (const r of calls.rows) {
         const seen = newest.get(r.payload.matchId);
@@ -284,7 +289,7 @@ describe('delivery contract', () => {
   });
 
   it('keeps one row per alert: a retry reuses it, so the in-app list shows the alert once', async () => {
-    const { service, calls, makeDue } = build({ outcomes: ['server'] });
+    const { service, calls, makeDue } = build({ outcomes: ['not-sent'] });
 
     await service.maybeNotifyMatch('match-1');
     makeDue();
@@ -353,9 +358,24 @@ describe('what a failed send leaves behind', () => {
     expect(calls.sends).toHaveLength(0);
   });
 
-  it('a server error is RETRY: held until due, then sent once', async () => {
+  it('a server error (5xx) is UNKNOWN and is never re-sent automatically (D7)', async () => {
     const { service, calls, status, makeDue } = build({
       outcomes: ['server'],
+    });
+
+    await service.maybeNotifyMatch('match-1');
+    makeDue();
+    await service.retryUndelivered();
+    await service.maybeNotifyMatch('match-1');
+
+    expect(status()).toEqual(['UNKNOWN']);
+    expect(calls.sends).toHaveLength(0);
+    expect(calls.marked).toEqual([]);
+  });
+
+  it('a connection that never opened (not-sent) is RETRY: held until due, then sent once', async () => {
+    const { service, calls, status, makeDue } = build({
+      outcomes: ['not-sent'],
     });
 
     await service.maybeNotifyMatch('match-1');

@@ -2,9 +2,10 @@ import { Controller, Get } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { CrawlStatus, JobStatus, Role } from '@prisma/client';
 import { Queue } from 'bullmq';
+import { REDIS_PROTOCOLS, requireServiceUrl } from '@careeros/shared';
 import { PrismaService } from '../../prisma/prisma.service';
 import { Roles } from '../../common/decorators/roles.decorator';
-import { NOT_BRIEF_RECORD } from '../notifications/brief-delivery';
+import { countOrdinaryNotificationsSince } from '../notifications/alert-corrections';
 
 const QUEUES = [
   'refresh-all',
@@ -20,16 +21,15 @@ const QUEUES = [
 ];
 
 /**
- * Notifications created since `since`. The daily brief's delivery records are bookkeeping, not
- * notifications, so they are not counted (brief-delivery.ts).
+ * Notifications created since `since`, as the admin dashboard counts them. Alert corrections, their
+ * summaries (Option 2) and the daily brief's delivery records (brief-delivery.ts) are bookkeeping, not
+ * notifications, so none of them is counted. One count does both: countOrdinaryNotificationsSince.
  */
 export function countNotificationsSince(
-  prisma: Pick<PrismaService, 'notification'>,
+  db: Parameters<typeof countOrdinaryNotificationsSince>[0],
   since: Date,
 ): Promise<number> {
-  return prisma.notification.count({
-    where: { createdAt: { gte: since }, AND: [NOT_BRIEF_RECORD] },
-  });
+  return countOrdinaryNotificationsSince(db, since);
 }
 
 /**
@@ -47,7 +47,12 @@ export class AdminController {
     private readonly prisma: PrismaService,
     config: ConfigService,
   ) {
-    this.redisUrl = config.get<string>('REDIS_URL', 'redis://localhost:6379');
+    // No default: it used to be the LIVE Redis on this machine.
+    this.redisUrl = requireServiceUrl(
+      'REDIS_URL',
+      config.get<string>('REDIS_URL'),
+      REDIS_PROTOCOLS,
+    );
   }
 
   @Get()
@@ -68,6 +73,8 @@ export class AdminController {
       this.prisma.job.count({ where: { status: JobStatus.ACTIVE } }),
       this.prisma.job.count({ where: { firstSeenAt: { gte: dayAgo } } }),
       this.prisma.jobMatch.count(),
+      // Ordinary notifications only: corrections, their summaries (Option 2, G4) and the
+      // daily-brief records (U8) are left out.
       countNotificationsSince(this.prisma, dayAgo),
       this.prisma.crawlRun.groupBy({
         by: ['status'],

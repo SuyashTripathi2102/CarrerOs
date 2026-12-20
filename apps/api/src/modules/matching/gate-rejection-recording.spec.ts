@@ -19,14 +19,25 @@ import { PIPELINE_DECISION_VERSION } from './pipeline-version';
  * must agree about which rows are binding.
  */
 
-/** Mirrors the NOT EXISTS clause in reconcileForUser's candidate query. */
+/**
+ * Mirrors the binding rule (bindingRule in binding-decision.sql.ts) that reconcileForUser's
+ * candidate query excludes on. Revision, not time, since the write-time guard (2026-11-25): a
+ * decision is binding only while it was made on the profile revision that is current now. In the
+ * cases below, "profile unchanged since the decision" is revision 1 of 1 and "profile edited after
+ * the decision" is revision 1 of 2.
+ */
 function isExcludedFromCandidates(row: {
   decidedAt: Date | null;
   decisionVersion: number | null;
-  profileUpdatedAt: Date;
+  decidedOnRevision: number | null;
+  profileRevision: number;
 }): boolean {
   if (row.decidedAt === null) return false;
-  if (row.decidedAt < row.profileUpdatedAt) return false;
+  if (
+    row.decidedOnRevision === null ||
+    row.decidedOnRevision !== row.profileRevision
+  )
+    return false;
   return row.decisionVersion === null || row.decisionVersion >= PIPELINE_DECISION_VERSION;
 }
 
@@ -40,14 +51,20 @@ describe('candidate exclusion predicate', () => {
       isExcludedFromCandidates({
         decidedAt: later,
         decisionVersion: PIPELINE_DECISION_VERSION,
-        profileUpdatedAt: epoch,
+        decidedOnRevision: 1,
+        profileRevision: 1,
       }),
     ).toBe(true);
   });
 
   it('a job never seen by the gate stays a candidate', () => {
     expect(
-      isExcludedFromCandidates({ decidedAt: null, decisionVersion: null, profileUpdatedAt: epoch }),
+      isExcludedFromCandidates({
+        decidedAt: null,
+        decisionVersion: null,
+        decidedOnRevision: 1,
+        profileRevision: 1,
+      }),
     ).toBe(false);
   });
 
@@ -57,7 +74,8 @@ describe('candidate exclusion predicate', () => {
       isExcludedFromCandidates({
         decidedAt: later,
         decisionVersion: PIPELINE_DECISION_VERSION - 1,
-        profileUpdatedAt: epoch,
+        decidedOnRevision: 1,
+        profileRevision: 1,
       }),
     ).toBe(false);
   });
@@ -65,7 +83,12 @@ describe('candidate exclusion predicate', () => {
   it('a scored match (decisionVersion NULL) is still excluded', () => {
     // Scored matches predate this field and must not be re-scored every run.
     expect(
-      isExcludedFromCandidates({ decidedAt: later, decisionVersion: null, profileUpdatedAt: epoch }),
+      isExcludedFromCandidates({
+        decidedAt: later,
+        decisionVersion: null,
+        decidedOnRevision: 1,
+        profileRevision: 1,
+      }),
     ).toBe(true);
   });
 
@@ -75,7 +98,8 @@ describe('candidate exclusion predicate', () => {
       isExcludedFromCandidates({
         decidedAt: epoch,
         decisionVersion: PIPELINE_DECISION_VERSION,
-        profileUpdatedAt: later,
+        decidedOnRevision: 1,
+        profileRevision: 2,
       }),
     ).toBe(false);
   });
@@ -85,7 +109,8 @@ describe('candidate exclusion predicate', () => {
       isExcludedFromCandidates({
         decidedAt: new Date('2026-06-01'),
         decisionVersion: PIPELINE_DECISION_VERSION,
-        profileUpdatedAt: later,
+        decidedOnRevision: 1,
+        profileRevision: 2,
       }),
     ).toBe(false);
   });
@@ -112,7 +137,6 @@ describe('candidate exclusion predicate', () => {
  * single shared constant is precisely what was missing.
  */
 describe('decision persistence invariant', () => {
-  const epoch = new Date('2026-01-01');
   const now = new Date('2026-08-15');
 
   /** What matching.service.recordGateRejections writes. */
@@ -129,7 +153,8 @@ describe('decision persistence invariant', () => {
       isExcludedFromCandidates({
         decidedAt: now,
         decisionVersion: gateRefusalStamp(),
-        profileUpdatedAt: epoch,
+        decidedOnRevision: 1,
+        profileRevision: 1,
       }),
     ).toBe(true);
   });
@@ -141,7 +166,8 @@ describe('decision persistence invariant', () => {
       isExcludedFromCandidates({
         decidedAt: now,
         decisionVersion: deepScoreStamp(),
-        profileUpdatedAt: epoch,
+        decidedOnRevision: 1,
+        profileRevision: 1,
       }),
     ).toBe(true);
   });
@@ -150,7 +176,12 @@ describe('decision persistence invariant', () => {
     // Generalised: whatever the constant becomes, the two paths move together.
     const paths = [gateRefusalStamp(), deepScoreStamp()];
     const excluded = paths.map((v) =>
-      isExcludedFromCandidates({ decidedAt: now, decisionVersion: v, profileUpdatedAt: epoch }),
+      isExcludedFromCandidates({
+        decidedAt: now,
+        decisionVersion: v,
+        decidedOnRevision: 1,
+        profileRevision: 1,
+      }),
     );
     expect(new Set(excluded).size).toBe(1);
   });
@@ -161,7 +192,12 @@ describe('decision persistence invariant', () => {
     const stale = PIPELINE_DECISION_VERSION - 1;
     for (const v of [stale, stale]) {
       expect(
-        isExcludedFromCandidates({ decidedAt: now, decisionVersion: v, profileUpdatedAt: epoch }),
+        isExcludedFromCandidates({
+          decidedAt: now,
+          decisionVersion: v,
+          decidedOnRevision: 1,
+          profileRevision: 1,
+        }),
       ).toBe(false);
     }
   });
@@ -236,7 +272,8 @@ describe('needs-review escalation', () => {
       isExcludedFromCandidates({
         decidedAt: r.decidedAt,
         decisionVersion: r.decisionVersion,
-        profileUpdatedAt: epoch,
+        decidedOnRevision: 1,
+        profileRevision: 1,
       }),
     ).toBe(true);
   });
@@ -248,7 +285,8 @@ describe('needs-review escalation', () => {
       isExcludedFromCandidates({
         decidedAt: now,
         decisionVersion: PIPELINE_DECISION_VERSION - 1,
-        profileUpdatedAt: epoch,
+        decidedOnRevision: 1,
+        profileRevision: 1,
       }),
     ).toBe(false);
   });
@@ -258,7 +296,8 @@ describe('needs-review escalation', () => {
       isExcludedFromCandidates({
         decidedAt: epoch,
         decisionVersion: PIPELINE_DECISION_VERSION,
-        profileUpdatedAt: now,
+        decidedOnRevision: 1,
+        profileRevision: 2,
       }),
     ).toBe(false);
   });
