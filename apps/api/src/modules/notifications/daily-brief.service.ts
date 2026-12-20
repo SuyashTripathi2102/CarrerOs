@@ -1,4 +1,10 @@
-import { Injectable, Logger } from '@nestjs/common';
+import {
+  Inject,
+  Injectable,
+  Logger,
+  Optional,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
@@ -8,7 +14,13 @@ import {
 import { activeVersionSql, notActedOnSql } from '../matching/active-resume.sql';
 import { locationTags } from '../matching/location-filter';
 import { opportunityScore, type HiringTrend } from '../matching/opportunity-score';
-import { TelegramChannel } from './channels';
+import { TelegramChannel, TelegramSendError } from './channels';
+import {
+  type BriefClaim,
+  type BriefDeliveryStore,
+  type BriefOutcome,
+  PrismaBriefDeliveryStore,
+} from './brief-delivery';
 import { publicDashboardUrl } from './dashboard-url';
 import {
   ageLabel,
@@ -31,6 +43,63 @@ import {
  * worth a person's attention.
  */
 export const LARGE_RETIREMENT_MIN = 50;
+
+/** The calendar day in IST (UTC+05:30, no daylight saving), as YYYY-MM-DD. */
+export function istDay(now: Date): string {
+  return new Date(now.getTime() + 5.5 * 3_600_000).toISOString().slice(0, 10);
+}
+
+/**
+ * Whether a failed brief may be sent again without risking a duplicate. Only failures where
+ * the message certainly did not arrive qualify: nothing was sent yet (the brief could not be
+ * composed), the connection never opened (DNS, unreachable: the wake-from-sleep case), or
+ * Telegram answered 429 (it refused the request, asking us to slow down). A 5xx ('server') does
+ * not qualify: Telegram may have taken the message before failing to answer. Nor does a timeout
+ * or a lost reply ('ambiguous'). A refused bot or chat ('config', 'rejected') would only fail
+ * again.
+ */
+export function briefFailureIsRetryable(
+  err: unknown,
+  sendAttempted: boolean,
+): boolean {
+  if (!sendAttempted) return true;
+  return (
+    err instanceof TelegramSendError &&
+    (err.failure === 'not-sent' || err.failure === 'rate-limited')
+  );
+}
+
+/**
+ * The CONSIDER digest's retry rule, unchanged by the brief's: it still retries a 5xx. The digest
+ * is not at most once (a retry, or the next day's digest, can resend what a 5xx or a crash
+ * delivered); making it so is a separate change.
+ */
+function digestFailureIsRetryable(err: unknown): boolean {
+  return (
+    err instanceof TelegramSendError &&
+    (err.failure === 'not-sent' ||
+      err.failure === 'rate-limited' ||
+      err.failure === 'server')
+  );
+}
+
+/** What the brief's delivery record says after a failed attempt (see brief-delivery.ts). */
+export function briefOutcomeOf(
+  err: unknown,
+  sendAttempted: boolean,
+): BriefOutcome {
+  if (briefFailureIsRetryable(err, sendAttempted)) return 'RETRY';
+  if (
+    err instanceof TelegramSendError &&
+    (err.failure === 'config' || err.failure === 'rejected')
+  )
+    return 'FAILED';
+  // 'ambiguous', or an unclassified error after the send began: it may have arrived.
+  return 'UNKNOWN';
+}
+
+/** DI token for the brief's delivery-record store; Postgres unless a test supplies another. */
+export const BRIEF_DELIVERY_STORE = Symbol('BRIEF_DELIVERY_STORE');
 const LARGE_RETIREMENT_LINES = 5;
 
 export interface LargeRetirement {
@@ -56,7 +125,11 @@ export class DailyBriefService {
     private readonly prisma: PrismaService,
     private readonly telegram: TelegramChannel,
     config: ConfigService,
+    @Optional()
+    @Inject(BRIEF_DELIVERY_STORE)
+    deliveries?: BriefDeliveryStore,
   ) {
+    this.deliveries = deliveries ?? new PrismaBriefDeliveryStore(prisma);
     this.dashboardUrl = publicDashboardUrl(config.get<string>('DASHBOARD_URL'));
     this.largeRetirementsOn = parseRetirementDropGuard(
       config.get<string>(RETIREMENT_DROP_GUARD),
@@ -65,6 +138,8 @@ export class DailyBriefService {
 
   private readonly dashboardUrl: string | null;
   private readonly largeRetirementsOn: boolean;
+  /** The durable per-user, per-IST-day delivery record of the scheduled brief. */
+  private readonly deliveries: BriefDeliveryStore;
 
   /**
    * Midday CONSIDER digest (notification policy, 2026-07-09): APPLY jobs push
@@ -82,6 +157,7 @@ export class DailyBriefService {
     });
 
     let sent = 0;
+    let retryable = 0;
     for (const user of users) {
       // Recently seen jobs first; UNVERIFIED ones (not listed by a crawl within
       // the freshness window) still appear, below them, labelled with their age.
@@ -149,7 +225,18 @@ export class DailyBriefService {
         : undefined;
 
       if (this.telegram.isConfigured()) {
-        await this.telegram.send(lines.join('\n'), { buttons });
+        try {
+          await this.telegram.send(lines.join('\n'), { buttons });
+        } catch (err) {
+          // Retry now only what the digest's rule allows (digestFailureIsRetryable). Anything else
+          // (a timeout may have delivered it) is left unmarked, so tomorrow's digest has it again.
+          const again = digestFailureIsRetryable(err);
+          if (again) retryable++;
+          this.logger.error(
+            `consider digest failed for ${user.id}${again ? ' (will retry)' : ' (tomorrow)'}: ${err instanceof Error ? err.message : err}`,
+          );
+          continue;
+        }
       } else {
         this.logger.log(`[consider-digest]\n${lines.join('\n').replace(/<[^>]+>/g, '')}`);
       }
@@ -160,11 +247,29 @@ export class DailyBriefService {
       });
       sent++;
     }
+    if (retryable > 0) {
+      throw new ServiceUnavailableException(
+        `consider digest not delivered to ${retryable} user(s); sent ${sent}: retry`,
+      );
+    }
     return { sent };
   }
 
-  /** Compose + send the brief for every user with a parsed primary resume. */
-  async sendAll(): Promise<{ sent: number }> {
+  /**
+   * Compose + send the brief for every user with a parsed primary resume: at most one brief per
+   * user per IST day, across API restarts and instances (the durable record in brief-delivery.ts).
+   *
+   * If any user's brief certainly did not arrive (see briefFailureIsRetryable), or another attempt
+   * still holds a user's claim, this throws after trying everyone, so the worker's job fails and
+   * BullMQ retries it. A retry skips every user whose record says sent or possibly sent.
+   * On 22 Nov 2026 the brief that fired as the laptop woke failed on DNS (EAI_AGAIN) and was lost,
+   * because the failure was logged and the job still succeeded.
+   *
+   * Without a Telegram channel the brief is only logged, every run, and no record is written.
+   */
+  async sendAll(
+    now: Date = new Date(),
+  ): Promise<{ sent: number; skipped: number }> {
     const users = await this.prisma.user.findMany({
       where: {
         resumes: { some: { isPrimary: true, versions: { some: { embedding: { isNot: null } } } } },
@@ -172,27 +277,102 @@ export class DailyBriefService {
       select: { id: true, name: true },
     });
 
+    const today = istDay(now);
+    const configured = this.telegram.isConfigured();
     let sent = 0;
+    let skipped = 0;
+    let retryable = 0;
     for (const user of users) {
+      let claim: Extract<BriefClaim, { claimed: true }> | null = null;
+      let sendAttempted = false;
       try {
-        const text = await this.compose(user.id, user.name);
-        if (this.telegram.isConfigured()) {
-          await this.telegram.send(text, {
-            buttons: this.dashboardUrl
-              ? [[{ text: '📊 Open Mission Control', url: this.dashboardUrl }]]
-              : undefined,
-          });
-          sent++;
-        } else {
-          this.logger.log(`[daily-brief]\n${text.replace(/<[^>]+>/g, '')}`);
+        if (configured) {
+          const got = await this.deliveries.claim(user.id, today, now);
+          if (!got.claimed) {
+            skipped++;
+            if (got.reason === 'in-progress') {
+              // Another attempt holds it. Retry later: by then it has sent, or its claim is stale.
+              retryable++;
+              this.logger.warn(
+                `daily brief for ${user.id}: another attempt holds today's claim (will retry)`,
+              );
+            } else if (got.reason === 'malformed') {
+              // Fail closed: an unreadable record may describe a brief that arrived.
+              this.logger.error(
+                `daily brief for ${user.id}: today's delivery record is malformed (${got.problem}); ` +
+                  'held, not sent and not overwritten',
+              );
+            } else if (got.reason !== 'already-sent') {
+              this.logger.warn(
+                `daily brief for ${user.id}: ${got.reason} earlier today; not sent again`,
+              );
+            }
+            continue;
+          }
+          claim = got;
         }
+        const text = await this.compose(user.id, user.name);
+        if (!claim) {
+          this.logger.log(`[daily-brief]\n${text.replace(/<[^>]+>/g, '')}`);
+          continue;
+        }
+        if (
+          !(await this.deliveries.markSending(
+            user.id,
+            today,
+            claim.token,
+            new Date(),
+          ))
+        ) {
+          // A later attempt took over a claim it judged stale; that attempt sends, not this one.
+          skipped++;
+          this.logger.warn(
+            `daily brief for ${user.id}: claim taken over; not sent by this attempt`,
+          );
+          continue;
+        }
+        sendAttempted = true;
+        await this.telegram.send(text, {
+          buttons: this.dashboardUrl
+            ? [[{ text: '📊 Open Mission Control', url: this.dashboardUrl }]]
+            : undefined,
+        });
+        sent++;
+        await this.settleBrief(user.id, today, claim.token, 'SENT');
       } catch (err) {
+        const outcome = briefOutcomeOf(err, sendAttempted);
+        if (outcome === 'RETRY') retryable++;
+        if (claim) await this.settleBrief(user.id, today, claim.token, outcome);
         this.logger.error(
-          `daily brief failed for ${user.id}: ${err instanceof Error ? err.message : err}`,
+          `daily brief failed for ${user.id}${outcome === 'RETRY' ? ' (will retry)' : ` (${outcome})`}: ${err instanceof Error ? err.message : err}`,
         );
       }
     }
-    return { sent };
+    if (retryable > 0) {
+      throw new ServiceUnavailableException(
+        `daily brief not delivered to ${retryable} user(s); sent ${sent}, skipped ${skipped}: retry`,
+      );
+    }
+    return { sent, skipped };
+  }
+
+  /**
+   * Records an attempt's outcome. A failure to record is logged, never thrown: the record then
+   * stays SENDING (never resent) after a send, or PENDING (claimable once stale) before one.
+   */
+  private async settleBrief(
+    userId: string,
+    day: string,
+    token: string,
+    outcome: BriefOutcome,
+  ): Promise<void> {
+    try {
+      await this.deliveries.settle(userId, day, token, outcome, new Date());
+    } catch (err) {
+      this.logger.error(
+        `daily brief for ${userId}: outcome ${outcome} not recorded (${err instanceof Error ? err.message : err})`,
+      );
+    }
   }
 
   /** Structured brief — consumed by the Telegram formatter AND the dashboard. */

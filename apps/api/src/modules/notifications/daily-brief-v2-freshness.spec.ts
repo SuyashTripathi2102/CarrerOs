@@ -1,3 +1,4 @@
+import { MemoryBriefDeliveryStore } from './brief-delivery';
 import { DailyBriefService } from './daily-brief.service';
 import {
   recentlySeenFirstSql,
@@ -57,6 +58,7 @@ function build(answer: (text: string) => unknown[]) {
       },
     } as never,
     { get: () => undefined } as never,
+    new MemoryBriefDeliveryStore(),
   );
   return { service, queries, sends };
 }

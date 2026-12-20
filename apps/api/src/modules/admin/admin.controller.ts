@@ -21,6 +21,18 @@ const QUEUES = [
 ];
 
 /**
+ * Notifications created since `since`, as the admin dashboard counts them. Alert corrections, their
+ * summaries (Option 2) and the daily brief's delivery records (brief-delivery.ts) are bookkeeping, not
+ * notifications, so none of them is counted. One count does both: countOrdinaryNotificationsSince.
+ */
+export function countNotificationsSince(
+  db: Parameters<typeof countOrdinaryNotificationsSince>[0],
+  since: Date,
+): Promise<number> {
+  return countOrdinaryNotificationsSince(db, since);
+}
+
+/**
  * Internal health dashboard (ChatGPT-review request, C.5): one endpoint that
  * answers "is the machine alive and what did it do today" — invaluable the
  * first time something breaks silently on the VPS.
@@ -61,8 +73,9 @@ export class AdminController {
       this.prisma.job.count({ where: { status: JobStatus.ACTIVE } }),
       this.prisma.job.count({ where: { firstSeenAt: { gte: dayAgo } } }),
       this.prisma.jobMatch.count(),
-      // Ordinary notifications only: corrections and summaries are left out (Option 2, G4).
-      countOrdinaryNotificationsSince(this.prisma, dayAgo),
+      // Ordinary notifications only: corrections, their summaries (Option 2, G4) and the
+      // daily-brief records (U8) are left out.
+      countNotificationsSince(this.prisma, dayAgo),
       this.prisma.crawlRun.groupBy({
         by: ['status'],
         where: { startedAt: { gte: dayAgo } },

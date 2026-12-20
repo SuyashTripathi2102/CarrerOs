@@ -8,6 +8,7 @@ import {
   type DeliveryStatus,
 } from './alert-delivery';
 import { lockAlert } from './alert-lock';
+import { BRIEF_KIND } from './brief-delivery';
 
 /**
  * Option 2 (design revision 6, approved 26 Nov 2026): correcting an APPLY alert that no longer
@@ -452,9 +453,11 @@ export function planSummary(group: {
 
 /**
  * G4: the admin health figure "notifications in the last 24 h" counts ordinary notification
- * activity only, so corrections and summaries are left out. Written in SQL so that rows with
- * no `kind` (every alert) are counted: `payload->>'kind'` is NULL for them, and a plain
- * NOT IN would drop them.
+ * activity only, so corrections and summaries are left out, and so are the daily brief's
+ * delivery records (DAILY_DIGEST rows of kind BRIEF_KIND, brief-delivery.ts). Written in SQL
+ * so that rows with no `kind` (every alert) are counted: `payload->>'kind'` is NULL for them,
+ * and a plain NOT IN would drop them. The same COALESCE keeps a DAILY_DIGEST row with no kind
+ * counted, as NOT_BRIEF_RECORD does.
  */
 export async function countOrdinaryNotificationsSince(
   db: Pick<PrismaClient, '$queryRaw'>,
@@ -463,6 +466,7 @@ export async function countOrdinaryNotificationsSince(
   const [{ n }] = await db.$queryRaw<{ n: bigint }[]>`
     SELECT count(*) AS n FROM notifications
     WHERE "createdAt" AT TIME ZONE 'UTC' >= ${since}
-      AND COALESCE(payload->>'kind', '') NOT IN (${CORRECTION_KIND}, ${CORRECTION_SUMMARY_KIND})`;
+      AND COALESCE(payload->>'kind', '') NOT IN (${CORRECTION_KIND}, ${CORRECTION_SUMMARY_KIND})
+      AND NOT ("type" = 'DAILY_DIGEST' AND COALESCE(payload->>'kind', '') = ${BRIEF_KIND})`;
   return Number(n);
 }

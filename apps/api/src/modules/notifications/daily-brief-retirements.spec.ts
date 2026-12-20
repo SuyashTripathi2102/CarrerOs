@@ -1,4 +1,5 @@
 import { Logger } from '@nestjs/common';
+import { MemoryBriefDeliveryStore } from './brief-delivery';
 import {
   DailyBriefService,
   formatLargeRetirements,
@@ -99,6 +100,7 @@ function build(
     prisma as never,
     telegram as never,
     config as never,
+    new MemoryBriefDeliveryStore(),
   );
   // data()'s real shape: the v2 brief reads mustApply and worthALook as well.
   jest.spyOn(service, 'data').mockResolvedValue({
@@ -196,7 +198,7 @@ describe('the section inside the brief', () => {
 
   it('a failing query costs the section, not the brief', async () => {
     const { service, sent } = build({ guard: 'on', queryThrows: true });
-    await expect(service.sendAll()).resolves.toEqual({ sent: 1 });
+    await expect(service.sendAll()).resolves.toEqual({ sent: 1, skipped: 0 });
     expect(sent[0]).toContain('Daily Brief');
     expect(sent[0]).not.toContain('Large retirements');
     expect(Logger.prototype.warn).toHaveBeenCalledWith(
