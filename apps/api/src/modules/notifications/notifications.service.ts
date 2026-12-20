@@ -247,7 +247,7 @@ export class NotificationsService {
     if (match.verdict !== 'APPLY') {
       this.logger.log(
         `holding notification for "${match.job.title}" — verdict ${match.verdict ?? 'UNDECIDED'} ` +
-          `(${match.verdictCode ?? 'no code'}: ${match.verdictReason?.split('\n')[0] ?? 'no reason recorded'})`,
+          `(${match.verdictCode ?? 'no code'}: ${leadReason(match.verdictReason) ?? 'no reason recorded'})`,
       );
       return false;
     }
@@ -2600,8 +2600,8 @@ const SUMMARY_REASON_MAX = 200;
  * The text of a summary (design revision 7.2, 5.5; approved 1 Dec). Two distinct sections,
  * by each line's own wording: the jobs whose alert was confirmed SENT, then those whose
  * delivery cannot be confirmed ("if you saw"). A section with no lines is left out. Each
- * line's reason is the first line of its verdictReason, cut at a sentence boundary to
- * SUMMARY_REASON_MAX characters before escaping. Every dynamic value is HTML-escaped.
+ * line's reason is the lead line of its verdictReason (leadReason), cut at a sentence boundary
+ * to SUMMARY_REASON_MAX characters before escaping. Every dynamic value is HTML-escaped.
  *
  * The text is never longer than CORRECTION_TEXT_MAX, measured on the escaped text: the first
  * tier that fits is used. Everything; then without the Details lines; then also without the
@@ -2652,12 +2652,22 @@ export function summaryText(lines: SummaryLine[]): string {
   return build(false, false, 1);
 }
 
-/** The first line of a reason, cut at a sentence boundary (5.5); null when there is none. */
-function firstReason(reason: string | null): string | null {
-  const line = (reason ?? '')
+/**
+ * The line that says why a verdict is held: the first warning line (a blocker, or the score line
+ * B16 puts first), else the first line. decide() lists the positives before its blockers, so the
+ * first line alone can be a positive such as "strong resume match". null when there is none.
+ */
+function leadReason(reason: string | null): string | null {
+  const lines = (reason ?? '')
     .split('\n')
     .map((l) => l.trim())
-    .find(Boolean);
+    .filter(Boolean);
+  return lines.find((l) => l.startsWith('⚠')) ?? lines[0] ?? null;
+}
+
+/** The lead line of a reason, cut at a sentence boundary (5.5); null when there is none. */
+function firstReason(reason: string | null): string | null {
+  const line = leadReason(reason);
   return line ? truncateAtSentence(line, SUMMARY_REASON_MAX).text : null;
 }
 
