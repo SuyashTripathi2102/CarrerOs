@@ -298,9 +298,12 @@ export class NotificationsService {
    * Driven by the alerts' delivery records, not by unsent matches: an APPLY
    * match held by a gate (countries, staleness, already applied) has no record
    * and never enters this queue. One query reads the newest row of each alert
-   * from the last RETRY_WINDOW_MS whose match is still unsent, in three bounded
-   * parts, so a pass never reads more than RETRY_BATCH + SETTLE_BATCH +
-   * MALFORMED_SHOWN rows however many alerts are open:
+   * (each user and match) from the last RETRY_WINDOW_MS whose match is that
+   * user's and still unsent, in three bounded parts, so a pass never reads more
+   * than RETRY_BATCH + SETTLE_BATCH + MALFORMED_SHOWN rows however many alerts
+   * are open. A row naming another user's match (only a corrupted or
+   * hand-edited row can) is never picked: nothing is sent from it, settled,
+   * moved back or reported, and it cannot hide that user's own row.
    *   - send: QUEUED and due RETRY records, oldest due first, at most
    *     RETRY_BATCH, and none at all while sending is held. A record the pass
    *     picked but did not send (a gate held it, or sending became held
@@ -340,14 +343,15 @@ export class NotificationsService {
     // returned.
     const rows = await this.prisma.$queryRaw<OpenAlert[]>`
       WITH latest AS (
-        SELECT DISTINCT ON (n.payload->>'matchId')
+        SELECT DISTINCT ON (n."userId", n.payload->>'matchId')
+               n."userId" AS "userId",
                n.payload->>'matchId' AS "matchId", n.id AS "rowId",
                n.payload->'delivery' AS d,
                to_char(n."createdAt", 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_iso
         FROM notifications n
         WHERE n."createdAt" AT TIME ZONE 'UTC' >= now() - ${windowSec} * interval '1 second'
           AND n.payload->>'matchId' IS NOT NULL
-        ORDER BY n.payload->>'matchId', n."createdAt" DESC
+        ORDER BY n."userId", n.payload->>'matchId', n."createdAt" DESC
       ),
       open AS MATERIALIZED (
         SELECT l.*,
@@ -374,7 +378,7 @@ export class NotificationsService {
         FROM latest l
         WHERE (SELECT m."notifiedAt" IS NULL AND m.verdict = 'APPLY' AND j.status = 'ACTIVE'
                FROM job_matches m JOIN jobs j ON j.id = m."jobId"
-               WHERE m.id = l."matchId")
+               WHERE m.id = l."matchId" AND m."userId" = l."userId")
       ),
       picked AS (
         (SELECT 'send' AS bucket, "rowId", NULL::bigint AS "malformedTotal"
@@ -499,10 +503,27 @@ export class NotificationsService {
    * lock: if the send's own outcome lands in between, it is kept, and the next
    * pass settles what it says. A record that changed into anything else since
    * the pass read it is left alone.
+   *
+   * Ownership first: before the record is read or written, the match must be
+   * the row's user's. A row naming another user's match is left exactly as it
+   * is, and that match is never marked. The query already leaves such rows out;
+   * this holds however settle() is reached. A match deleted since the query
+   * read it is settled as before: only the row's own record can be written, and
+   * the match is no longer there to mark.
    */
   private async settle(alert: OpenAlert): Promise<void> {
     const arrived = await this.prisma.$transaction(async (tx) => {
       await this.lockAlert(tx, alert.matchId);
+      const owner = await tx.jobMatch.findUnique({
+        where: { id: alert.matchId },
+        select: { userId: true },
+      });
+      if (owner && owner.userId !== alert.userId) {
+        this.logger.error(
+          `alert row ${alert.rowId} (match ${alert.matchId}): the match belongs to another user; not settled`,
+        );
+        return false;
+      }
       const row = await tx.notification.findUnique({
         where: { id: alert.rowId },
         select: { payload: true },
