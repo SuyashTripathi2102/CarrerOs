@@ -311,3 +311,66 @@ describe('the crawl-board queue', () => {
     expect(api.recordBoardFailure).toHaveBeenCalledTimes(2);
   });
 });
+
+describe('crawlBoard: when saving the fetched jobs fails (B2)', () => {
+  const throttled = new Error(
+    'API POST /internal/boards/ingest -> 429: {"statusCode":429,"message":"ThrottlerException: Too Many Requests"}',
+  );
+  const fetched = () => Promise.resolve(ONE_JOB);
+
+  it('before the last attempt: logged, rethrown for a retry, nothing recorded', async () => {
+    const api = fakeApi();
+    api.ingestBoardJobs.mockRejectedValue(throttled);
+
+    const run = crawlBoard('freehire', api, fetched, { made: 0, max: 4 });
+
+    await expect(run).rejects.toThrow(
+      'freehire: fetched 1 jobs but could not save them (HTTP 429)',
+    );
+    await expect(run).rejects.not.toBeInstanceOf(UnrecoverableError);
+    expect(api.recordBoardFailure).not.toHaveBeenCalled();
+    expect(logged.join('\n')).toContain('FAILED (attempt 1/4)');
+    expect(logged.join('\n')).toContain('retrying with backoff');
+  });
+
+  it('on the last attempt: one FAILED run is recorded with the reason, and the error is rethrown', async () => {
+    const api = fakeApi();
+    api.ingestBoardJobs.mockRejectedValue(throttled);
+
+    const run = crawlBoard('freehire', api, fetched, { made: 3, max: 4 });
+
+    await expect(run).rejects.toThrow('could not save them (HTTP 429)');
+    expect(api.recordBoardFailure).toHaveBeenCalledTimes(1);
+    expect(api.recordBoardFailure).toHaveBeenCalledWith(
+      'freehire',
+      'freehire: fetched 1 jobs but could not save them (HTTP 429)',
+    );
+    expect(logged.join('\n')).toContain('recorded FAILED; not retried');
+  });
+
+  it('when recording also fails, the log says the FAILED run could not be saved', async () => {
+    const api = fakeApi();
+    api.ingestBoardJobs.mockRejectedValue(throttled);
+    api.recordBoardFailure.mockRejectedValue(
+      new Error('API POST /internal/boards/failed -> 503: unavailable'),
+    );
+
+    await expect(
+      crawlBoard('freehire', api, fetched, { made: 3, max: 4 }),
+    ).rejects.toThrow('could not save them');
+    expect(logged.join('\n')).toContain(
+      'the FAILED run could NOT be saved (HTTP 503)',
+    );
+  });
+
+  it('the reason names the HTTP code only, never the request body or a URL', async () => {
+    const api = fakeApi();
+    api.ingestBoardJobs.mockRejectedValue(throttled);
+
+    await expect(
+      crawlBoard('freehire', api, fetched, { made: 3, max: 4 }),
+    ).rejects.toThrow();
+    const [, reason] = api.recordBoardFailure.mock.calls[0] as [string, string];
+    expect(reason).not.toMatch(/ThrottlerException|https?:|\/internal\//);
+  });
+});
