@@ -15,6 +15,12 @@ import type { RequirementCheck } from '../notifications/decision';
 /** Characters of each posting the scoring call reads. A longer posting counts as cut off. */
 export const SCORE_JD_CHARS = 6_000;
 
+/**
+ * Sources whose description is only the listing's snippet, never the posting: Jooble's API returns
+ * about 270 characters (B19). Their requirements cannot be read in full, whatever the answer says.
+ */
+export const SNIPPET_SOURCES: ReadonlySet<string> = new Set(['jooble']);
+
 export interface RequirementAnswer {
   check: RequirementCheck;
   /**
@@ -28,7 +34,12 @@ export interface RequirementAnswer {
 export function readRequirements(
   raw: unknown,
   descriptionChars: number,
+  /** The job's source: a snippet source is always UNREADABLE. */
+  source?: string | null,
 ): RequirementAnswer {
+  // B19: a snippet source can never be read in full, whatever the answer says, or if none came.
+  if (source != null && SNIPPET_SOURCES.has(source))
+    return { check: { status: 'UNREADABLE' }, missingSkills: null };
   const notGiven: RequirementAnswer = {
     check: { status: 'FIELDS_MISSING' },
     missingSkills: null,

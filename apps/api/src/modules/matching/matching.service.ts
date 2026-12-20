@@ -347,9 +347,15 @@ export class MatchingService {
       const countries = await this.preferredCountries(user.id);
       const { resumeVersionId, profileRevision } = resume;
       const candidates = await this.prisma.$queryRaw<
-        { id: string; title: string; description: string; similarity: number }[]
+        {
+          id: string;
+          title: string;
+          description: string;
+          source: string | null;
+          similarity: number;
+        }[]
       >`
-        SELECT j.id, j.title, j.description,
+        SELECT j.id, j.title, j.description, j.source,
                1 - (je.vector <=> re.vector) AS similarity
         FROM job_embeddings je
         JOIN jobs j ON j.id = je."jobId" AND j.status = 'ACTIVE'
@@ -584,9 +590,14 @@ export class MatchingService {
     // finished in 286ms and reported success. Keying it on (jobId, userId), as
     // it was before that, was the same bug one level up.
     const candidates = await this.prisma.$queryRaw<
-      { id: string; title: string; description: string }[]
+      {
+        id: string;
+        title: string;
+        description: string;
+        source: string | null;
+      }[]
     >`
-      SELECT j.id, j.title, j.description
+      SELECT j.id, j.title, j.description, j.source
       FROM job_embeddings je
       JOIN jobs j ON j.id = je."jobId" AND j.status = 'ACTIVE'
       CROSS JOIN (SELECT vector FROM resume_embeddings WHERE "resumeVersionId" = ${resume.resumeVersionId}) re
@@ -773,7 +784,12 @@ export class MatchingService {
    */
   private async gateByRole(
     userId: string,
-    candidates: { id: string; title: string; description: string }[],
+    candidates: {
+      id: string;
+      title: string;
+      description: string;
+      source?: string | null;
+    }[],
     /** The run's resume version: the gate judges against ITS profile, not whichever is active now. */
     resumeVersionId: string,
   ): Promise<{
@@ -1231,7 +1247,13 @@ export class MatchingService {
   private async scoreAndUpsert(
     userId: string,
     resume: ResumeContext,
-    toScore: { id: string; title: string; description: string }[],
+    toScore: {
+      id: string;
+      title: string;
+      description: string;
+      /** B19: a snippet source is read as a cut-off posting. */
+      source?: string | null;
+    }[],
     path: WritePath = 'reconcile',
     discarded: DiscardCounts = {},
   ): Promise<{ matchIds: string[]; failedJobIds: string[] }> {
@@ -1266,13 +1288,18 @@ export class MatchingService {
         continue;
       }
 
-      const descriptionChars = new Map(
-        batch.map((b) => [b.id, b.description.length]),
+      const posting = new Map(
+        batch.map((b) => [
+          b.id,
+          { chars: b.description.length, source: b.source },
+        ]),
       );
       for (const s of scores) {
+        const job = posting.get(s.jobId);
         const req = readRequirements(
           s.requirements,
-          descriptionChars.get(s.jobId) ?? Number.POSITIVE_INFINITY,
+          job?.chars ?? Number.POSITIVE_INFINITY,
+          job?.source,
         );
         // Keyed on the resume version: re-running for the same version is idempotent, a new
         // version writes a new row beside the old one. Through the write-time guard: scores never
@@ -1793,9 +1820,17 @@ export class MatchingService {
     resume: ResumeContext,
     limit: number,
     countries: string[] = [],
-  ): Promise<{ id: string; title: string; description: string; similarity: number }[]> {
+  ): Promise<
+    {
+      id: string;
+      title: string;
+      description: string;
+      source: string | null;
+      similarity: number;
+    }[]
+  > {
     return this.prisma.$queryRaw`
-      SELECT j.id, j.title, j.description,
+      SELECT j.id, j.title, j.description, j.source,
              1 - (je.vector <=> re.vector) AS similarity
       FROM job_embeddings je
       JOIN jobs j ON j.id = je."jobId" AND j.status = 'ACTIVE'

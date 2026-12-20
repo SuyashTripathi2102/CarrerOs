@@ -1,6 +1,8 @@
+import { decide } from '../notifications/decision';
 import { MatchingService } from './matching.service';
 import {
   SCORE_JD_CHARS,
+  SNIPPET_SOURCES,
   readRequirements,
   storedRequirementCheck,
 } from './requirement-check';
@@ -132,6 +134,92 @@ describe('readRequirements: what one scoring answer means', () => {
     expect(readRequirements({}, SCORE_JD_CHARS + 1).check).toEqual({
       status: 'FIELDS_MISSING',
     });
+  });
+});
+
+describe('readRequirements: a source that sends only a snippet (B19)', () => {
+  it('a Jooble snippet is unreadable, however good the answer', () => {
+    expect(readRequirements(answer(), 270, 'jooble')).toEqual({
+      check: { status: 'UNREADABLE' },
+      missingSkills: null,
+    });
+  });
+
+  it('its length does not matter', () => {
+    expect(readRequirements(answer(), 2_000, 'jooble').check).toEqual({
+      status: 'UNREADABLE',
+    });
+  });
+
+  it.each([
+    ['no answer at all', undefined],
+    ['null', null],
+    ['an empty object', {}],
+    ['wrong types', answer({ readable: 'yes', missingMandatory: 'Java' })],
+    [
+      'a self-contradicting answer',
+      answer({ mandatoryStated: false, missingMandatory: ['Java'] }),
+    ],
+  ])(
+    'a malformed or absent answer from it is still unreadable: %s',
+    (_why, raw) => {
+      expect(readRequirements(raw, 270, 'jooble')).toEqual({
+        check: { status: 'UNREADABLE' },
+        missingSkills: null,
+      });
+      // The same answer from another source fails validation as before.
+      expect(readRequirements(raw, 270, 'greenhouse').check).toEqual({
+        status: 'FIELDS_MISSING',
+      });
+    },
+  );
+
+  it.each([
+    'greenhouse',
+    'lever',
+    'freehire',
+    'remoteok',
+    'adzuna',
+    null,
+    undefined,
+  ])('another source (%s) is read as before', (source) => {
+    expect(readRequirements(answer(), 270, source)).toEqual(
+      readRequirements(answer(), 270),
+    );
+  });
+
+  it('the snippet sources are exactly Jooble', () => {
+    expect([...SNIPPET_SOURCES]).toEqual(['jooble']);
+  });
+
+  it('no answer, length or score makes a Jooble job APPLY', () => {
+    const answers = [
+      answer(),
+      answer({ mandatoryStated: false }),
+      answer({ missingOptional: ['Docker'] }),
+      answer({ missingMandatory: ['Java'] }),
+      answer({ readable: false }),
+      {},
+      undefined,
+    ];
+    for (const raw of answers)
+      for (const chars of [0, 200, 270, SCORE_JD_CHARS, SCORE_JD_CHARS + 1]) {
+        const { check, missingSkills } = readRequirements(raw, chars, 'jooble');
+        expect(check).toEqual({ status: 'UNREADABLE' });
+        expect(missingSkills).toBeNull();
+        for (const opportunityScore of [60, 75, 90, 100]) {
+          const d = decide({
+            opportunityScore,
+            resumeMatch: 95,
+            missingSkills: [],
+            modules: [],
+            requirements: check,
+            candidateSkills: ['Node.js'],
+          });
+          expect(d.verdict).toBe('CONSIDER');
+          expect(d.skillHold).toBe(true);
+        }
+      }
   });
 });
 
