@@ -58,7 +58,21 @@ describe('afterSend: what each send outcome leaves on the record', () => {
     });
   });
 
-  it.each(['server', 'not-sent'] as const)(
+  it('a server failure (5xx) is UNKNOWN too: it may have arrived, never re-sent automatically (D7)', () => {
+    const next = afterSend(
+      sending(0),
+      {
+        ok: false,
+        failure: 'server',
+        error: 'Telegram sendMessage -> 502: Bad Gateway',
+      },
+      NOW,
+    );
+    expect(next).toMatchObject({ status: 'UNKNOWN', attempts: 1 });
+    expect(next.nextAttemptAt).toBeUndefined();
+  });
+
+  it.each(['not-sent'] as const)(
     'a %s failure is RETRY after the backoff',
     (failure) => {
       const next = afterSend(
@@ -102,7 +116,7 @@ describe('afterSend: what each send outcome leaves on the record', () => {
   it(`gives up as FAILED after ${MAX_ATTEMPTS} counted attempts`, () => {
     const next = afterSend(
       sending(MAX_ATTEMPTS - 1),
-      { ok: false, failure: 'server', error: '502' },
+      { ok: false, failure: 'not-sent', error: 'ECONNREFUSED' },
       NOW,
     );
     expect(next.status).toBe('FAILED');

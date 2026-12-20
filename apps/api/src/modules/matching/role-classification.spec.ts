@@ -634,6 +634,43 @@ describe('actionFor — what to DO, not what the system concluded', () => {
     expect(actionFor({ ...args, verdict: 'SKIP' })).toBe('SKIP');
     expect(actionFor({ ...args, verdict: 'NEEDS_REVIEW' })).toBe('REVIEW_FIRST');
   });
+
+  describe('a CONSIDER held by the skill check (C3a) is never WORTH_APPLYING', () => {
+    const strong = { targetRoleFit: 100, specializationFit: 88, resumeFit: 78 };
+
+    it.each([true, false])(
+      'the one-year stretch, capsAtConsider %s',
+      (capsAtConsider) => {
+        const args = { ...base, ...strong, capsAtConsider };
+        expect(actionFor(args)).toBe('WORTH_APPLYING');
+        expect(actionFor({ ...args, skillHold: true })).toBe('REVIEW_FIRST');
+        expect(actionFor({ ...args, skillHold: false })).toBe('WORTH_APPLYING');
+      },
+    );
+
+    it('it only ever lowers the label', () => {
+      const low = {
+        ...base,
+        fit: 'ADJACENT' as TargetFit,
+        targetRoleFit: 65,
+        specializationFit: 0,
+        resumeFit: 65,
+      };
+      expect(actionFor({ ...low, skillHold: true })).toBe('LOW_PRIORITY');
+      const adjacent = {
+        ...base,
+        fit: 'ADJACENT' as TargetFit,
+        targetRoleFit: 71,
+        specializationFit: 57,
+        resumeFit: 55,
+      };
+      expect(actionFor({ ...adjacent, skillHold: true })).toBe('REVIEW_FIRST');
+      for (const verdict of ['APPLY', 'SKIP', 'NEEDS_REVIEW'] as const)
+        expect(
+          actionFor({ ...base, ...strong, verdict, skillHold: true }),
+        ).toBe(actionFor({ ...base, ...strong, verdict }));
+    });
+  });
 });
 
 describe('Needs Review holds genuine uncertainty, not obvious non-development', () => {

@@ -78,7 +78,14 @@ type Stored = {
 } | null;
 
 type Outcome =
-  'ok' | { failure: string; status?: number; retryAfterSec?: number };
+  | 'ok'
+  | {
+      failure: string;
+      status?: number;
+      retryAfterSec?: number;
+      /** Telegram took the message, and then the reply was this failure (D7). */
+      accepted?: boolean;
+    };
 
 /**
  * Telegram stand-in. Decides per message by the job title in its text and, like
@@ -111,6 +118,8 @@ class FakeTelegram {
     const next = key ? (this.plans.get(key)!.shift() ?? 'ok') : 'ok';
     if (next !== 'ok' && next.failure === 'config')
       this.held = 'Telegram refused the bot configuration';
+    // The message reached the user although the reply was a failure.
+    if (next !== 'ok' && next.accepted) this.sent.push(title);
     if (next !== 'ok')
       throw new SendError(
         next.failure,
@@ -300,9 +309,18 @@ describeDb('alert delivery against Postgres', () => {
     const user = await prisma.user.create({
       data: { email: `w2-${++seq}@example.test` },
     });
-    const resume = await prisma.resume.create({ data: { userId: user.id } });
+    // S4 (F-c): as production writes it, the user's first resume is primary and the version
+    // that matches were scored against is activated. Only the fixture changes; no assertion.
+    const resume = await prisma.resume.create({
+      data: { userId: user.id, isPrimary: true },
+    });
     const version = await prisma.resumeVersion.create({
-      data: { resumeId: resume.id, versionNumber: 1, fileKey: 'k' },
+      data: {
+        resumeId: resume.id,
+        versionNumber: 1,
+        fileKey: 'k',
+        activatedAt: new Date(),
+      },
     });
     const company = await prisma.company.create({
       data: { name: `Acme ${seq}` },
@@ -458,7 +476,8 @@ describeDb('alert delivery against Postgres', () => {
         status: 400,
       })),
     );
-    telegram.plan('Deliverable Role', { failure: 'server', status: 503 });
+    // A failure that certainly did not deliver (D7: a 5xx is no longer one; it is UNKNOWN).
+    telegram.plan('Deliverable Role', { failure: 'not-sent' });
 
     for (const a of alerts) await service.maybeNotifyMatch(ids[a.title]);
     await makeDue();
@@ -477,7 +496,8 @@ describeDb('alert delivery against Postgres', () => {
       config as never,
     );
     const { ids } = await seed([{ title: 'Backend Engineer', ageMin: 60 }]);
-    telegram.plan('Backend Engineer', { failure: 'server', status: 503 });
+    // A failure that certainly did not deliver (D7: a 5xx is no longer one; it is UNKNOWN).
+    telegram.plan('Backend Engineer', { failure: 'not-sent' });
     await service.maybeNotifyMatch(ids['Backend Engineer']);
     await makeDue();
 
@@ -515,7 +535,7 @@ describeDb('alert delivery against Postgres', () => {
     async () => {
       const cases: [string, Outcome, string][] = [
         ['A refused', { failure: 'rejected', status: 400 }, 'FAILED'],
-        ['B server', { failure: 'server', status: 502 }, 'RETRY'],
+        ['B server', { failure: 'server', status: 502 }, 'UNKNOWN'], // D7
         [
           'C limited',
           { failure: 'rate-limited', status: 429, retryAfterSec: 35 },
@@ -545,10 +565,70 @@ describeDb('alert delivery against Postgres', () => {
       }
       const wait = async (title: string) =>
         Date.parse((await stateOf(ids[title]))[0]!.nextAttemptAt!) - Date.now();
-      expect(await wait('B server')).toBeGreaterThan(9 * 60_000);
+      // D7: a 5xx is UNKNOWN, with nothing scheduled; the backoff is checked on a RETRY instead.
+      expect(
+        (await stateOf(ids['B server']))[0]!.nextAttemptAt,
+      ).toBeUndefined();
+      expect(await wait('D unreached')).toBeGreaterThan(9 * 60_000);
       expect(await wait('C limited')).toBeLessThan(36_000);
       expect(await wait('F config')).toBeGreaterThan(59 * 60_000);
       expect((await stateOf(ids['F config']))[0]!.attempts).toBe(0);
+    },
+  );
+
+  // ── D7: a 5xx does not say whether Telegram took the message ──────────────────
+  itFixed(
+    'D7-1: Telegram takes the alert and then answers 502; it is UNKNOWN and the user gets it once',
+    async () => {
+      const telegram = new FakeTelegram();
+      const service = new NotificationsService(
+        prisma as never,
+        telegram as never,
+        config as never,
+      );
+      const { ids } = await seed([{ title: 'Backend Engineer', ageMin: 60 }]);
+      telegram.plan('Backend Engineer', {
+        failure: 'server',
+        status: 502,
+        accepted: true,
+      });
+
+      await service.maybeNotifyMatch(ids['Backend Engineer']);
+      await makeDue();
+      for (let pass = 0; pass < 3; pass++) await service.retryUndelivered();
+      await service.maybeNotifyMatch(ids['Backend Engineer']);
+
+      // Before D7 this was RETRY, and the retry pass delivered it a second time.
+      expect(
+        (await stateOf(ids['Backend Engineer'])).map((s) => s?.status),
+      ).toEqual(['UNKNOWN']);
+      expect(telegram.sent).toEqual(['Backend Engineer']);
+      expect(telegram.attempts).toBe(1);
+    },
+  );
+
+  itFixed(
+    'D7-2 (the accepted cost): Telegram did not take it and answers 502; no push, never re-sent, the alert stays in-app',
+    async () => {
+      const telegram = new FakeTelegram();
+      const service = new NotificationsService(
+        prisma as never,
+        telegram as never,
+        config as never,
+      );
+      const { ids } = await seed([{ title: 'Backend Engineer', ageMin: 60 }]);
+      telegram.plan('Backend Engineer', { failure: 'server', status: 502 });
+
+      await service.maybeNotifyMatch(ids['Backend Engineer']);
+      await makeDue();
+      for (let pass = 0; pass < 3; pass++) await service.retryUndelivered();
+      await service.maybeNotifyMatch(ids['Backend Engineer']); // matching it again sends nothing either
+
+      const states = await stateOf(ids['Backend Engineer']);
+      expect(states.map((s) => s?.status)).toEqual(['UNKNOWN']); // one in-app row
+      expect(telegram.sent).toEqual([]);
+      expect(telegram.attempts).toBe(1);
+      expect(await notifiedAt(ids['Backend Engineer'])).toBeNull();
     },
   );
 
@@ -1057,9 +1137,17 @@ describeDb('alert delivery against Postgres', () => {
       const user = await prisma.user.create({
         data: { email: `w2-scale@example.test` },
       });
-      const resume = await prisma.resume.create({ data: { userId: user.id } });
+      // S4 (F-c): a primary resume with an activated version, as production writes it.
+      const resume = await prisma.resume.create({
+        data: { userId: user.id, isPrimary: true },
+      });
       const version = await prisma.resumeVersion.create({
-        data: { resumeId: resume.id, versionNumber: 1, fileKey: 'k' },
+        data: {
+          resumeId: resume.id,
+          versionNumber: 1,
+          fileKey: 'k',
+          activatedAt: new Date(),
+        },
       });
       const company = await prisma.company.create({
         data: { name: 'Acme scale' },

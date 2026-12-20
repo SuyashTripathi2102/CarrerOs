@@ -144,7 +144,9 @@ export default function ReviewProfile({ params }: { params: Promise<{ versionId:
   const [saved, setSaved] = useState<SaveResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [activated, setActivated] = useState(false);
-  const [rescored, setRescored] = useState<number | null>(null);
+  // What Re-evaluate actually did: decisions re-made from scores that were computed on the
+  // current profile, and jobs left open because their scores predate the profile change.
+  const [rescored, setRescored] = useState<{ rescored: number; pending: number } | null>(null);
 
   useEffect(() => {
     apiGet<ResumeProfile>(`/resumes/versions/${versionId}/profile`)
@@ -200,16 +202,19 @@ export default function ReviewProfile({ params }: { params: Promise<{ versionId:
   }
 
   /**
-   * Re-score existing matches in place against the just-saved profile. No
-   * re-activation, no LLM — the resume scores are already stored. This is the
-   * light path for "I corrected a skill"; full activation is only for a new
-   * resume version.
+   * Re-decide existing matches in place. No LLM: it re-decides only matches whose stored scores
+   * were computed on the CURRENT profile. A corrected profile makes every older score stale, so
+   * those jobs stay open until they get a fresh AI score — which needs AI budget, and is not
+   * something this button can do. The message says so rather than claiming they were re-evaluated.
    */
   async function reevaluate() {
     setBusy(true);
     try {
-      const r = await apiPost<{ rescored: number; notified: number }>(`/matches/rescore`, {});
-      setRescored(r.rescored);
+      const r = await apiPost<{ rescored: number; notified: number; pending?: number }>(
+        `/matches/rescore`,
+        {},
+      );
+      setRescored({ rescored: r.rescored, pending: r.pending ?? 0 });
       setSaved((s) => (s ? { ...s, rescoreRequired: false } : s));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -250,9 +255,8 @@ export default function ReviewProfile({ params }: { params: Promise<{ versionId:
       <Shell>
         <h1 className="text-2xl font-semibold tracking-tight">Resume activated</h1>
         <p className="mt-2 text-sm text-neutral-400">
-          Every actionable job is being re-scored against this resume. It takes a few minutes —
-          around 300 jobs at a paced rate. Jobs you were already told about will not be re-sent
-          unless a job moved up to APPLY.
+          CareerOS re-scores every actionable job against this resume while AI budget is available.
+          Jobs you were already told about will not be re-sent unless a job moved up to APPLY.
         </p>
         <a
           href={`/resumes/${versionId}/changes`}
@@ -412,13 +416,31 @@ export default function ReviewProfile({ params }: { params: Promise<{ versionId:
       )}
 
       {rescored !== null && (
-        <p className="mt-4 rounded-lg border border-emerald-900 bg-emerald-950/40 p-3 text-sm text-emerald-300">
-          Re-evaluated <strong className="font-medium">{rescored}</strong> jobs against your updated
-          profile.{' '}
-          <a href="/" className="underline underline-offset-2 hover:text-emerald-200">
-            See your matches →
-          </a>
-        </p>
+        <div className="mt-4 space-y-2">
+          {rescored.pending > 0 && (
+            <p className="rounded-lg border border-amber-900 bg-amber-950/40 p-3 text-sm text-amber-300">
+              Re-scoring is pending for <strong className="font-medium">{rescored.pending}</strong>{' '}
+              {rescored.pending === 1 ? 'job' : 'jobs'}. Previous results may remain visible until
+              fresh scores are available. Fresh scores against your corrected profile need AI
+              budget, and run only while it is available.
+            </p>
+          )}
+          {rescored.rescored > 0 && (
+            <p className="rounded-lg border border-emerald-900 bg-emerald-950/40 p-3 text-sm text-emerald-300">
+              Re-decided <strong className="font-medium">{rescored.rescored}</strong>{' '}
+              {rescored.rescored === 1 ? 'job' : 'jobs'} whose scores already reflect your current
+              profile.{' '}
+              <a href="/" className="underline underline-offset-2 hover:text-emerald-200">
+                See your matches →
+              </a>
+            </p>
+          )}
+          {rescored.pending === 0 && rescored.rescored === 0 && (
+            <p className="rounded-lg border border-zinc-800 bg-zinc-900/40 p-3 text-sm text-zinc-300">
+              No matches to re-decide yet.
+            </p>
+          )}
+        </div>
       )}
 
       <div className="mt-6 flex items-center gap-3">
@@ -447,8 +469,8 @@ export default function ReviewProfile({ params }: { params: Promise<{ versionId:
         </button>
       </div>
       <p className="mt-2 text-[11px] text-neutral-600">
-        Activating re-scores every actionable job against this resume and keeps the old scores for
-        comparison.
+        Activating re-scores every actionable job against this resume while AI budget is available,
+        and keeps the old scores for comparison.
       </p>
     </Shell>
   );

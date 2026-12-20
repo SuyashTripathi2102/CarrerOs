@@ -4,6 +4,7 @@ import { CrawlStatus, JobStatus, Role } from '@prisma/client';
 import { Queue } from 'bullmq';
 import { PrismaService } from '../../prisma/prisma.service';
 import { Roles } from '../../common/decorators/roles.decorator';
+import { countOrdinaryNotificationsSince } from '../notifications/alert-corrections';
 
 const QUEUES = [
   'refresh-all',
@@ -54,7 +55,8 @@ export class AdminController {
       this.prisma.job.count({ where: { status: JobStatus.ACTIVE } }),
       this.prisma.job.count({ where: { firstSeenAt: { gte: dayAgo } } }),
       this.prisma.jobMatch.count(),
-      this.prisma.notification.count({ where: { createdAt: { gte: dayAgo } } }),
+      // Ordinary notifications only: corrections and summaries are left out (Option 2, G4).
+      countOrdinaryNotificationsSince(this.prisma, dayAgo),
       this.prisma.crawlRun.groupBy({
         by: ['status'],
         where: { startedAt: { gte: dayAgo } },
