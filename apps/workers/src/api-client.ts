@@ -5,17 +5,27 @@ import type {
   DiscoveryResult,
   NormalizedJob,
 } from '@careeros/shared';
+import { HTTP_PROTOCOLS, requireServiceUrl } from '@careeros/shared';
 
 /**
  * The workers' only write path — everything goes through the API's internal
  * endpoints (shared-secret header). Workers never touch Postgres directly.
+ *
+ * API_URL has no default: on this machine the old one
+ * (http://localhost:3001/api) was the LIVE API, so a worker started with an
+ * incomplete environment wrote to production. A missing, empty or malformed
+ * API_URL now throws before any request.
  */
 export class ApiClient {
   private readonly baseUrl: string;
   private readonly token: string;
 
   constructor() {
-    this.baseUrl = process.env.API_URL ?? 'http://localhost:3001/api';
+    this.baseUrl = requireServiceUrl(
+      'API_URL',
+      process.env.API_URL,
+      HTTP_PROTOCOLS,
+    );
     const token = process.env.INTERNAL_API_TOKEN;
     if (!token) throw new Error('INTERNAL_API_TOKEN is not set');
     this.token = token;
@@ -126,6 +136,22 @@ export class ApiClient {
       entries,
       ...(discoverySource ? { discoverySource } : {}),
     });
+  }
+
+  /** A company crawl that failed in the worker, recorded as a FAILED crawl run. */
+  recordCompanyFailure(
+    companyId: string,
+    source: string,
+    reason: string,
+  ): Promise<{ crawlRunId: string }> {
+    return this.request(
+      'POST',
+      `/internal/companies/${companyId}/crawl-failed`,
+      {
+        source,
+        reason: reason.slice(0, 300),
+      },
+    );
   }
 
   /** `reason` must hold codes and counts only, never a request URL (keys live in some). */

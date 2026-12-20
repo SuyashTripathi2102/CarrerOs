@@ -2,8 +2,10 @@ import { Controller, Get } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { CrawlStatus, JobStatus, Role } from '@prisma/client';
 import { Queue } from 'bullmq';
+import { REDIS_PROTOCOLS, requireServiceUrl } from '@careeros/shared';
 import { PrismaService } from '../../prisma/prisma.service';
 import { Roles } from '../../common/decorators/roles.decorator';
+import { countOrdinaryNotificationsSince } from '../notifications/alert-corrections';
 
 const QUEUES = [
   'refresh-all',
@@ -33,7 +35,12 @@ export class AdminController {
     private readonly prisma: PrismaService,
     config: ConfigService,
   ) {
-    this.redisUrl = config.get<string>('REDIS_URL', 'redis://localhost:6379');
+    // No default: it used to be the LIVE Redis on this machine.
+    this.redisUrl = requireServiceUrl(
+      'REDIS_URL',
+      config.get<string>('REDIS_URL'),
+      REDIS_PROTOCOLS,
+    );
   }
 
   @Get()
@@ -54,7 +61,8 @@ export class AdminController {
       this.prisma.job.count({ where: { status: JobStatus.ACTIVE } }),
       this.prisma.job.count({ where: { firstSeenAt: { gte: dayAgo } } }),
       this.prisma.jobMatch.count(),
-      this.prisma.notification.count({ where: { createdAt: { gte: dayAgo } } }),
+      // Ordinary notifications only: corrections and summaries are left out (Option 2, G4).
+      countOrdinaryNotificationsSince(this.prisma, dayAgo),
       this.prisma.crawlRun.groupBy({
         by: ['status'],
         where: { startedAt: { gte: dayAgo } },

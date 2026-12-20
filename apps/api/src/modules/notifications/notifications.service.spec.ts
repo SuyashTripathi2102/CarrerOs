@@ -21,6 +21,7 @@ const PUBLIC = 'https://careeros.example.com';
 
 const baseMatch = (id = 'match-1') => ({
   id,
+  userId: 'user-1', // the match's own user, as user.id below: settle() checks it
   jobId: `job-${id}`,
   opportunityScore: 90,
   overallScore: 80,
@@ -42,6 +43,9 @@ const baseMatch = (id = 'match-1') => ({
     workMode: 'REMOTE',
     postedAt: new Date(),
     firstSeenAt: new Date(),
+    // Every real job row carries these; the APPLY gate reads them.
+    status: 'ACTIVE',
+    lastSeenAt: new Date(),
     salaryMin: null,
     salaryMax: null,
     currency: null,
@@ -75,6 +79,8 @@ function build(
     onSend?: (rows: Row[]) => void;
     /** Runs once, just before the first compare-and-set write: another writer's change. */
     beforeFirstWrite?: (rows: Row[]) => void;
+    /** Overrides on the match's job, e.g. its status or lastSeenAt. */
+    job?: Record<string, unknown>;
   } = {},
 ) {
   const calls = {
@@ -90,8 +96,12 @@ function build(
   /* eslint-disable @typescript-eslint/require-await */
   const prisma: Record<string, unknown> = {
     $executeRaw: async () => 1,
-    // The retry query: the newest row of every alert.
-    $queryRaw: async () => {
+    // The retry query: the newest row of every alert. S4: claim() also reads its F-a/F-c
+    // decision in one statement (plan r4, 4.1); this fake's match is APPLY under the user's
+    // active version, as every match here is, so that statement answers so.
+    $queryRaw: async (query?: unknown) => {
+      if (Array.isArray(query) && query.join('?').includes('AS active'))
+        return [{ verdict: baseMatch().verdict, active: true }];
       const newest = new Map<unknown, Row>();
       for (const r of calls.rows) {
         const seen = newest.get(r.payload.matchId);
@@ -109,7 +119,12 @@ function build(
     jobMatch: {
       findUnique: async ({ where }: { where: { id: string } }) => {
         if (where.id === opts.throwsFor) throw new Error('database hiccup');
-        return { ...baseMatch(where.id), notifiedAt: null };
+        const match = baseMatch(where.id);
+        return {
+          ...match,
+          job: { ...match.job, ...opts.job },
+          notifiedAt: null,
+        };
       },
       update: async ({ where }: { where: { id: string } }) => {
         if (opts.updateFails) throw new Error('database write failed');
@@ -274,7 +289,7 @@ describe('delivery contract', () => {
   });
 
   it('keeps one row per alert: a retry reuses it, so the in-app list shows the alert once', async () => {
-    const { service, calls, makeDue } = build({ outcomes: ['server'] });
+    const { service, calls, makeDue } = build({ outcomes: ['not-sent'] });
 
     await service.maybeNotifyMatch('match-1');
     makeDue();
@@ -343,9 +358,24 @@ describe('what a failed send leaves behind', () => {
     expect(calls.sends).toHaveLength(0);
   });
 
-  it('a server error is RETRY: held until due, then sent once', async () => {
+  it('a server error (5xx) is UNKNOWN and is never re-sent automatically (D7)', async () => {
     const { service, calls, status, makeDue } = build({
       outcomes: ['server'],
+    });
+
+    await service.maybeNotifyMatch('match-1');
+    makeDue();
+    await service.retryUndelivered();
+    await service.maybeNotifyMatch('match-1');
+
+    expect(status()).toEqual(['UNKNOWN']);
+    expect(calls.sends).toHaveLength(0);
+    expect(calls.marked).toEqual([]);
+  });
+
+  it('a connection that never opened (not-sent) is RETRY: held until due, then sent once', async () => {
+    const { service, calls, status, makeDue } = build({
+      outcomes: ['not-sent'],
     });
 
     await service.maybeNotifyMatch('match-1');
@@ -589,5 +619,120 @@ describe('every write to an existing record is a compare-and-set on the version 
       version: 3,
     });
     expect(calls.sends).toHaveLength(0);
+  });
+});
+
+/**
+ * Stale-job suppression, phase A: an APPLY alert goes out only for a job a crawl
+ * listed within the last 48 hours. Anything else is held, visibly (a log line),
+ * without touching the job, the match or any delivery record.
+ */
+describe('freshness gate', () => {
+  const hoursAgo = (h: number) => new Date(Date.now() - h * 3_600_000);
+
+  it('holds an APPLY whose job was not listed within 48 h: nothing sent, recorded or marked', async () => {
+    const log = jest
+      .spyOn(Logger.prototype, 'log')
+      .mockImplementation(() => undefined);
+    const { service, calls } = build({ job: { lastSeenAt: hoursAgo(72) } });
+
+    await expect(service.maybeNotifyMatch('match-1')).resolves.toBe(false);
+
+    expect(calls.sends).toEqual([]);
+    expect(calls.rows).toEqual([]);
+    expect(calls.marked).toEqual([]);
+    expect(log).toHaveBeenCalledWith(
+      expect.stringContaining('unverified, last seen 3 days ago'),
+    );
+    log.mockRestore();
+  });
+
+  it('holds an APPLY whose job is REMOVED, however recently it was seen', async () => {
+    const { service, calls } = build({
+      job: { status: 'REMOVED', lastSeenAt: new Date() },
+    });
+
+    await expect(service.maybeNotifyMatch('match-1')).resolves.toBe(false);
+
+    expect(calls.sends).toEqual([]);
+    expect(calls.rows).toEqual([]);
+  });
+
+  it('holds an APPLY whose job is EXPIRED, and says so', async () => {
+    const log = jest
+      .spyOn(Logger.prototype, 'log')
+      .mockImplementation(() => undefined);
+    const { service, calls } = build({
+      job: { status: 'EXPIRED', lastSeenAt: new Date() },
+    });
+
+    await expect(service.maybeNotifyMatch('match-1')).resolves.toBe(false);
+
+    expect(calls.sends).toEqual([]);
+    expect(calls.rows).toEqual([]);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('— expired,'));
+    log.mockRestore();
+  });
+
+  it('sends an APPLY whose job was listed 47 h ago', async () => {
+    const { service, calls } = build({ job: { lastSeenAt: hoursAgo(47) } });
+
+    await expect(service.maybeNotifyMatch('match-1')).resolves.toBe(true);
+
+    expect(calls.sends).toHaveLength(1);
+  });
+
+  it('treats a future lastSeenAt as seen now, and warns about the clock skew', async () => {
+    const warn = jest
+      .spyOn(Logger.prototype, 'warn')
+      .mockImplementation(() => undefined);
+    const { service, calls } = build({
+      job: { lastSeenAt: new Date(Date.now() + 3_600_000) },
+    });
+
+    await expect(service.maybeNotifyMatch('match-1')).resolves.toBe(true);
+
+    expect(calls.sends).toHaveLength(1);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('lastSeenAt is in the future'),
+    );
+    warn.mockRestore();
+  });
+});
+
+/** Job and career-page links come from external sources: only http(s) becomes a button. */
+describe('alert buttons and link safety', () => {
+  const buttonsOf = (calls: { sends: { buttons?: unknown[][] }[] }) =>
+    (calls.sends[0]?.buttons ?? []).flat() as { text: string; url?: string }[];
+
+  it('drops the Apply button for a javascript: job link, and keeps the rest of the card', async () => {
+    const { service, calls } = build({
+      dashboard: 'https://careeros.example.com',
+      job: { url: 'javascript:alert(1)' },
+    });
+
+    await expect(service.maybeNotifyMatch('match-1')).resolves.toBe(true);
+
+    const buttons = buttonsOf(calls);
+    expect(buttons.some((b) => b.text === '🚀 Apply')).toBe(false);
+    expect(
+      buttons.some((b) =>
+        (b.url ?? '').toLowerCase().startsWith('javascript:'),
+      ),
+    ).toBe(false);
+    expect(buttons.some((b) => b.text === '📄 Details')).toBe(true);
+  });
+
+  it('keeps the Apply button for an https job link', async () => {
+    const { service, calls } = build({
+      job: { url: 'https://jobs.example.com/1' },
+    });
+
+    await expect(service.maybeNotifyMatch('match-1')).resolves.toBe(true);
+
+    expect(buttonsOf(calls)).toContainEqual({
+      text: '🚀 Apply',
+      url: 'https://jobs.example.com/1',
+    });
   });
 });

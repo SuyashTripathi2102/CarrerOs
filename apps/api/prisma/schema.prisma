@@ -242,11 +242,15 @@ model ResumeVersion {
   // as manuallyAddedSkills, but stated per-skill and positively rather than as
   // an absence, so every surface can cite where a skill came from.
   skillProvenance     Json?
-  // When the confirmed profile last changed. Reconciliation re-scores matches
-  // decided before this instant. A resume VERSION is not a profile: correcting
-  // the skills on version 2 must re-score version 2's matches, and keying
-  // idempotence on the version id alone made that a silent no-op.
+  // When the confirmed profile last changed, for display. Binding decisions no
+  // longer compare against it (a clock cannot order a save against a decision
+  // write); they compare against profileRevision below.
   profileUpdatedAt    DateTime?
+  // Raised by exactly 1 on every confirmed-profile save, in SQL. A decision is
+  // binding only while job_matches.decidedOnRevision equals this. A database
+  // trigger refuses any update that changes confirmedProfile or
+  // profileUpdatedAt without raising it (migration 20261125120000).
+  profileRevision     Int       @default(1)
   // Matching uses the newest ACTIVATED version, never merely the newest upload.
   // Without this an unreviewed parse starts scoring jobs the instant the file
   // lands, which is exactly what the confirmation step exists to prevent.
@@ -496,6 +500,11 @@ model JobMatch {
   missingSkills   String[] @default([])
   reasoning       String? // LLM explanation shown in the dashboard
 
+  // C3a: the skill check from the same scoring answer, written with the scores (READ |
+  // NONE_STATED | UNREADABLE | FIELDS_MISSING, with its lists). NULL only on rows scored before
+  // C3a: decide() keeps the old missing-skills rule for those.
+  requirementCheck Json?
+
   // ── Opportunity Score (Phase C) ──
   opportunityScore Float? // 0-100 combined from scoreBreakdown modules
   scoreBreakdown   Json? // [{module, score, weight, reason}] — explainability
@@ -529,6 +538,13 @@ model JobMatch {
   actionRecommendation  String?
   decisionVersion       Int?
   decidedAt             DateTime?
+  // The resume version's profileRevision this decision was made on. NULL is
+  // never binding. Written only under the revision gate (match-writes.ts).
+  decidedOnRevision     Int?
+  // The profileRevision the stored LLM scores were computed on. NULL means not
+  // known to be current: no decision may be made from these scores. Gate
+  // decisions set it NULL (their scores are placeholders, not scores).
+  scoredOnRevision      Int?
 
   notifiedAt DateTime? // notification memory: set when the user was told
   createdAt  DateTime  @default(now())
@@ -646,8 +662,29 @@ model Notification {
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  // Option 2: the correction or summary covering this alert row, and the alert rows this
+  // message covers (see AlertCorrectionCoverage).
+  coveredBy AlertCorrectionCoverage?  @relation("CoveredAlert")
+  covers    AlertCorrectionCoverage[] @relation("CoveringMessage")
+
   @@index([userId, readAt])
   @@map("notifications")
+}
+
+/// Option 2 (design revision 6): which alert rows each correction or summary covers.
+/// The primary key on alertRowId makes "every alert row is covered by at most one live
+/// message" (C2) hold in the database itself. messageRowId is the correction row, or the
+/// summary row once a summary has absorbed the correction (a transfer, never a release).
+model AlertCorrectionCoverage {
+  alertRowId   String   @id
+  messageRowId String
+  createdAt    DateTime @default(now())
+
+  alert   Notification @relation("CoveredAlert", fields: [alertRowId], references: [id], onDelete: Cascade)
+  message Notification @relation("CoveringMessage", fields: [messageRowId], references: [id], onDelete: Cascade)
+
+  @@index([messageRowId])
+  @@map("alert_correction_coverage")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

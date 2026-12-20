@@ -634,6 +634,11 @@ export function actionFor(input: {
   resumeFit: number;
   fit: TargetFit;
   capsAtConsider: boolean;
+  /**
+   * C3a: the skill check held this CONSIDER (a missing required skill, or requirements not read in
+   * full). Then it is never "worth applying"; the flag only ever lowers the label.
+   */
+  skillHold?: boolean;
 }): ActionRecommendation {
   if (input.verdict === 'APPLY') return 'APPLY_NOW';
   if (input.verdict === 'SKIP') return 'SKIP';
@@ -641,12 +646,13 @@ export function actionFor(input: {
 
   // CONSIDER: a one-year experience stretch on your exact role and stack is a
   // job worth applying to, not a job worth skipping.
+  const worthApplying = input.skillHold ? 'REVIEW_FIRST' : 'WORTH_APPLYING';
   if (input.targetRoleFit >= 85 && input.resumeFit >= 70 && input.capsAtConsider) {
-    return 'WORTH_APPLYING';
+    return worthApplying;
   }
   if (input.specializationFit !== null && input.specializationFit < 50) return 'LOW_PRIORITY';
   if (input.fit === 'ADJACENT') return 'REVIEW_FIRST';
-  return input.targetRoleFit >= 85 && input.resumeFit >= 70 ? 'WORTH_APPLYING' : 'REVIEW_FIRST';
+  return input.targetRoleFit >= 85 && input.resumeFit >= 70 ? worthApplying : 'REVIEW_FIRST';
 }
 
 /**

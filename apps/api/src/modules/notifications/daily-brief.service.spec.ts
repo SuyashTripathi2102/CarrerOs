@@ -15,6 +15,8 @@ function build(opts: { dashboard?: string; sendThrows?: boolean } = {}) {
           title: 'Backend Engineer',
           company: 'Acme',
           jobId: 'job-1',
+          // Every real row carries it; the digest labels unverified jobs.
+          lastSeenAt: new Date(),
         },
       ]),
     jobMatch: {

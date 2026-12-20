@@ -4,6 +4,7 @@
  * network, no LLM, no fabricated percentages — every output is derived from
  * real, observed state so the home screen can lead with ACTION, not metrics.
  */
+import type { JobFreshness } from '../../common/job-freshness';
 
 export type Momentum = 'LOW' | 'MEDIUM' | 'HIGH' | 'VERY_HIGH';
 
@@ -43,6 +44,20 @@ export function weekMomentum(s: MomentumSignals): { level: Momentum; reason: str
             : 'warming up — get an application or a referral in motion';
 
   return { level, reason };
+}
+
+/**
+ * May Today say "Apply to X" about this feed item? Only for an evaluated APPLY
+ * whose job a crawl listed recently (job-freshness.ts). An UNVERIFIED APPLY,
+ * one whose source was crawled only partly or not lately, stays in Browse but is
+ * never presented as something to apply to today. A missing freshness is
+ * treated as unverified: the claim needs the evidence.
+ */
+export function isApplyToday(item: {
+  state: string;
+  freshness?: JobFreshness;
+}): boolean {
+  return item.state === 'APPLY' && item.freshness === 'RECENTLY_SEEN';
 }
 
 /** Freshness → competition read. New postings have the fewest applicants. */

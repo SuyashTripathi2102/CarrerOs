@@ -6,6 +6,7 @@ import {
   competitionChips,
   greeting,
   impactLabel,
+  isApplyToday,
   istHour,
   weekMomentum,
   type Impact,
@@ -121,7 +122,8 @@ export class TodayService {
     // presented as "Apply to XO Health — Opportunity 71".
     const feed = await this.matching.browseByFit(userId, { limit: 24 });
     const actionable = feed.items.filter((i) => !i.applied && !appliedJobIds.has(i.jobId));
-    const applyCandidates = actionable.filter((i) => i.state === 'APPLY');
+    // ...and only about a job a crawl has listed recently (isApplyToday).
+    const applyCandidates = actionable.filter(isApplyToday);
     // Strong-looking but unjudged. Surfaced as an explicit pending state so
     // recall survives without dressing a candidate up as a recommendation.
     const potentialCandidates = actionable.filter((i) => i.state === 'POTENTIAL');

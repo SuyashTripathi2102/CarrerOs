@@ -74,6 +74,12 @@ export const BoardFailureSchema = z.object({
   reason: z.string().min(1).max(300),
 });
 
+/** A company crawl that failed in the worker: the adapter's source name and a short reason. */
+export const CompanyCrawlFailureSchema = z.object({
+  source: z.string().regex(/^[a-z][a-z0-9-]{1,39}$/),
+  reason: z.string().min(1).max(300),
+});
+
 /**
  * Service-to-service API for workers/scraper. @Public() skips user-JWT auth;
  * InternalTokenGuard enforces the shared secret instead. Validation is Zod
@@ -139,6 +145,18 @@ export class InternalController {
   @Post('embeddings/reconcile')
   reconcileEmbeddings() {
     return this.ingest.reconcileEmbeddings();
+  }
+
+  /** A company crawl that failed in the worker: recorded FAILED, and retried after the 1 h backoff. */
+  @Post('companies/:id/crawl-failed')
+  recordCompanyFailure(@Param('id') companyId: string, @Body() body: unknown) {
+    const parsed = CompanyCrawlFailureSchema.safeParse(body);
+    if (!parsed.success) throw new BadRequestException(parsed.error.flatten());
+    return this.ingest.recordCompanyFailure(
+      companyId,
+      parsed.data.source,
+      parsed.data.reason,
+    );
   }
 
   /** A board crawl whose every request failed: recorded FAILED, not as an empty success. */
