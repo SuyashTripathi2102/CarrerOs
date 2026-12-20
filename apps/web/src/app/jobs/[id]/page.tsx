@@ -81,9 +81,33 @@ interface Detail {
 /** One plain-language line per verdict — what the numbers mean, so nobody has to interpret them. */
 const VERDICT_HEADLINE: Record<string, string> = {
   APPLY: 'Apply now — your role, your stack, and it clears the bar.',
-  CONSIDER: 'Worth applying — genuinely yours, with one thing to weigh.',
   NEEDS_REVIEW: 'Needs a look — CareerOS could not call this one confidently.',
   SKIP: 'Not a match for your search.',
+};
+
+/**
+ * A CONSIDER is worded by its stored action label (actionFor in the API), not by the verdict
+ * alone: a job CareerOS held back (a missing required skill, requirements it could not read in
+ * full) is REVIEW_FIRST, so only WORTH_APPLYING is called "genuinely yours".
+ */
+const CONSIDER_BY_ACTION: Record<string, { label: string; headline: string }> = {
+  WORTH_APPLYING: {
+    label: 'Worth applying',
+    headline: 'Worth applying — genuinely yours, with one thing to weigh.',
+  },
+  REVIEW_FIRST: {
+    label: 'Review first',
+    headline: 'Review first — CareerOS held this back; check the flagged point before applying.',
+  },
+  LOW_PRIORITY: {
+    label: 'Low priority',
+    headline: 'Low priority — a weak fit for your stack; only if something else draws you to it.',
+  },
+};
+/** A CONSIDER with no action label (decided before labels existed). */
+const CONSIDER_UNLABELLED = {
+  label: 'Worth a look',
+  headline: 'Worth a look — check the reasons below before applying.',
 };
 
 const stars = (pct: number | null) => {
@@ -200,6 +224,8 @@ export default function JobPage() {
   const co = detail?.company;
   const ats = detail?.atsKeywords;
   const vstyle = (v?.verdict && VERDICT_STYLE[v.verdict]) || VERDICT_STYLE.SKIP;
+  const consider =
+    v?.verdict === 'CONSIDER' ? (CONSIDER_BY_ACTION[v.action ?? ''] ?? CONSIDER_UNLABELLED) : null;
   const experience = c
     ? c.minimumYears == null
       ? 'No stated minimum'
@@ -380,10 +406,10 @@ export default function JobPage() {
             <div className="min-w-0">
               <div className={`flex items-center gap-2 text-lg font-semibold ${vstyle.text}`}>
                 <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${vstyle.dot}`} />
-                {vstyle.label}
+                {consider?.label ?? vstyle.label}
               </div>
               <p className="mt-1 text-sm text-neutral-300">
-                {VERDICT_HEADLINE[v.verdict] ?? ''}
+                {consider?.headline ?? VERDICT_HEADLINE[v.verdict] ?? ''}
               </p>
               {confidence && (
                 <p className="mt-1 text-xs text-neutral-500">Confidence: {confidence}</p>
