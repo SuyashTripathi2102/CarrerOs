@@ -1,6 +1,11 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { ListJobsDto } from './dto/list-jobs.dto';
 import { JobsRepository } from './jobs.repository';
+import {
+  jobFreshness,
+  lastSeenAge,
+  lastSeenLabel,
+} from '../../common/job-freshness';
 
 @Injectable()
 export class JobsService {
@@ -14,6 +19,14 @@ export class JobsService {
   async get(id: string) {
     const job = await this.jobs.findById(id);
     if (!job) throw new NotFoundException('Job not found');
-    return job;
+    // Every job stays reachable here, whatever its freshness; the page can show
+    // "Unverified, last seen 5 days ago" instead of implying it is open.
+    const now = new Date();
+    return {
+      ...job,
+      freshness: jobFreshness(job, now),
+      lastSeenLabel: lastSeenLabel(job.lastSeenAt, now),
+      lastSeenClockSkew: lastSeenAge(job.lastSeenAt, now).clockSkew,
+    };
   }
 }
