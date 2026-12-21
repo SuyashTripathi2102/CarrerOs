@@ -80,21 +80,29 @@ export function retryAfterSeconds(header: string | null): number | null {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
-/** Retries of one list page after HTTP 429, waiting Retry-After or 2 s, 4 s, 8 s. */
+/** Retries of one request after HTTP 429, waiting Retry-After or 2 s, 4 s, 8 s. */
 export const RATE_LIMIT_RETRIES = 3;
 const RATE_LIMIT_BASE_MS = 2_000;
-/** A Retry-After longer than this is capped: the next page should not wait minutes. */
+/**
+ * The longest Retry-After waited for. A longer one is not retried early (that would only earn
+ * another 429): the request is given up, so the page is partial or the posting unchecked.
+ */
 const RATE_LIMIT_MAX_WAIT_MS = 30_000;
 
+/** The waits between retries. Tests replace `wait`, so no test sleeps. */
+export const workdayTiming = { wait: (ms: number) => sleep(ms) };
+
 /**
- * Runs `post`, retrying only after HTTP 429 (Workday's rate limit), at most
- * RATE_LIMIT_RETRIES times. Every other failure, and a 429 after the last retry,
- * is thrown as it was, so the caller's partial-board handling is unchanged.
+ * Runs `post` (the probe, a list page or a posting detail), retrying only after HTTP 429
+ * (Workday's rate limit), at most RATE_LIMIT_RETRIES times. Every other failure, a 429 after the
+ * last retry, and a 429 whose Retry-After is over RATE_LIMIT_MAX_WAIT_MS are thrown as they
+ * were, so the caller decides: the probe fails the attempt, a list page ends the walk partial,
+ * a posting detail stays unchecked.
  */
 export async function postWithRateLimitRetry<T>(
   post: () => Promise<T>,
   label: string,
-  wait: (ms: number) => Promise<void> = sleep,
+  wait: (ms: number) => Promise<void> = (ms) => workdayTiming.wait(ms),
 ): Promise<T> {
   for (let attempt = 0; ; attempt++) {
     try {
@@ -107,12 +115,19 @@ export async function postWithRateLimitRetry<T>(
       ) {
         throw err;
       }
-      const ms = Math.min(
-        RATE_LIMIT_MAX_WAIT_MS,
+      if (
+        err.retryAfterSec != null &&
+        err.retryAfterSec * 1000 > RATE_LIMIT_MAX_WAIT_MS
+      ) {
+        console.log(
+          `[workday] ${label}: rate-limited (429), Retry-After ${err.retryAfterSec} s is over the ${RATE_LIMIT_MAX_WAIT_MS / 1000} s cap: not retried early`,
+        );
+        throw err;
+      }
+      const ms =
         err.retryAfterSec != null
           ? err.retryAfterSec * 1000
-          : RATE_LIMIT_BASE_MS * 2 ** attempt,
-      );
+          : RATE_LIMIT_BASE_MS * 2 ** attempt;
       console.log(
         `[workday] ${label}: rate-limited (429), retry ${attempt + 1}/${RATE_LIMIT_RETRIES} in ${Math.round(ms / 1000)} s`,
       );
@@ -291,7 +306,13 @@ async function getJson<T>(url: string, timeoutMs: number): Promise<T> {
     headers: { 'user-agent': UA, accept: 'application/json' },
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!res.ok) throw new Error(`GET ${url} -> ${res.status}`);
+  if (!res.ok) {
+    throw new HttpStatusError(
+      res.status,
+      retryAfterSeconds(res.headers?.get?.('retry-after') ?? null),
+      `GET ${url} -> ${res.status}`,
+    );
+  }
   return (await res.json()) as T;
 }
 
@@ -400,6 +421,8 @@ export interface WorkdayStats {
   indiaCandidates: number;
   detailFetched: number;
   detailFailed: number;
+  /** Of detailFailed, the postings that could not be checked (not a 404): they keep the board incomplete. */
+  detailUnknown: number;
   acceptedIndiaFresh: number;
   pages: number;
   repeatedPage: boolean;
@@ -420,11 +443,16 @@ async function fetchBoardInternal(identifier: string): Promise<BoardFetch> {
     );
   }
 
-  // One probe request: gives the facets AND the first page.
-  const probe = await postJson<ListResponse>(
-    listUrl(t),
-    { appliedFacets: {}, limit: PAGE_SIZE, offset: 0, searchText: '' },
-    LIST_TIMEOUT_MS,
+  // One probe request: gives the facets AND the first page. A 429 here is retried like any page;
+  // if it still fails, the attempt fails and the crawl job retries it later.
+  const probe = await postWithRateLimitRetry(
+    () =>
+      postJson<ListResponse>(
+        listUrl(t),
+        { appliedFacets: {}, limit: PAGE_SIZE, offset: 0, searchText: '' },
+        LIST_TIMEOUT_MS,
+      ),
+    `${t.tenant} probe`,
   );
   const india = findIndiaFacet(probe.facets);
 
@@ -445,23 +473,38 @@ async function fetchBoardInternal(identifier: string): Promise<BoardFetch> {
 
   const details = await mapLimit(candidates, DETAIL_CONCURRENCY, async (p) => {
     try {
-      const d = await getJson<DetailResponse>(
-        detailUrl(t, p.externalPath!),
-        DETAIL_TIMEOUT_MS,
+      const d = await postWithRateLimitRetry(
+        () =>
+          getJson<DetailResponse>(
+            detailUrl(t, p.externalPath!),
+            DETAIL_TIMEOUT_MS,
+          ),
+        `${t.tenant} detail ${p.externalPath}`,
       );
-      return { p, info: d.jobPostingInfo ?? null };
-    } catch {
-      return { p, info: null };
+      return { p, info: d.jobPostingInfo ?? null, gone: false };
+    } catch (err) {
+      // A 404 is a definite "gone". Anything else leaves the posting unchecked.
+      return {
+        p,
+        info: null,
+        gone: err instanceof HttpStatusError && err.status === 404,
+      };
     }
   });
 
   const jobs: NormalizedJob[] = [];
   let detailFailed = 0;
+  let detailUnknown = 0;
 
-  for (const { p, info } of details) {
+  for (const { p, info, gone } of details) {
     if (!info) {
+      // No country, no date, no description: it cannot be judged. A 404 means the posting is
+      // gone. Anything else (a 429 after the retries, a 5xx, a timeout, a network error, an
+      // unreadable reply) means it could not be checked: it may still be live, so the board
+      // cannot be called complete, or the sync would retire it.
       detailFailed++;
-      continue; // no country, no date, no description — cannot judge it
+      if (!gone) detailUnknown++;
+      continue;
     }
     // Country is authoritative here; the listing pre-filter was only a hint.
     const country = info.country?.descriptor ?? null;
@@ -500,23 +543,34 @@ async function fetchBoardInternal(identifier: string): Promise<BoardFetch> {
     indiaCandidates: candidates.length,
     detailFetched: details.length,
     detailFailed,
+    detailUnknown,
     acceptedIndiaFresh: jobs.length,
     pages,
     repeatedPage,
     facetFiltered: Boolean(india),
   };
 
+  // A posting that could not be checked keeps the board incomplete: the sync then retires
+  // nothing this crawl, and the next crawl decides. Keeping a possibly live job beats retiring it.
+  const unchecked =
+    detailUnknown > 0
+      ? `${detailUnknown} posting detail request(s) could not be checked (rate limit, server error, timeout, network or unreadable reply)`
+      : null;
+  const reason =
+    [truncatedReason, unchecked].filter(Boolean).join('; ') || null;
+
   console.log(
     `[workday] ${t.tenant}/${t.site}: listed=${postings.length} pages=${pages}` +
-      `${repeatedPage ? ' [REPEATED-PAGE]' : ''}${truncatedReason ? ' [TRUNCATED]' : ''} ` +
+      `${repeatedPage ? ' [REPEATED-PAGE]' : ''}${truncatedReason ? ' [TRUNCATED]' : ''}` +
+      `${unchecked ? ' [UNCHECKED]' : ''} ` +
       `facet=${india ? 'country' : 'local'} ` +
-      `candidates=${candidates.length} detailFailed=${detailFailed} accepted=${jobs.length}`,
+      `candidates=${candidates.length} detailFailed=${detailFailed} detailUnknown=${detailUnknown} accepted=${jobs.length}`,
   );
 
   return {
     jobs,
-    complete: truncatedReason === null,
-    reason: truncatedReason ?? undefined,
+    complete: reason === null,
+    reason: reason ?? undefined,
   };
 }
 

@@ -374,10 +374,13 @@ describe('rate limit (HTTP 429): retried, then reported as before', () => {
     expect(s.calls()).toBe(3);
   });
 
-  it('honours Retry-After, capped at 30 s', async () => {
+  it('honours Retry-After up to 30 s, and gives up rather than retry early when asked to wait longer', async () => {
     const s = scripted([rateLimited(7), rateLimited(120), 'ok']);
-    await postWithRateLimitRetry(s.post, 'acme list @0', s.wait);
-    expect(s.waits).toEqual([7_000, 30_000]);
+    await expect(
+      postWithRateLimitRetry(s.post, 'acme list @0', s.wait),
+    ).rejects.toThrow('-> 429');
+    expect(s.waits).toEqual([7_000]);
+    expect(s.calls()).toBe(2);
   });
 
   it(`gives up after ${RATE_LIMIT_RETRIES} retries and throws the 429, so the board is still reported partial`, async () => {
