@@ -226,6 +226,19 @@ describe('resolveDayRecord: fails closed', () => {
     });
   });
 
+  it('F3: one created in the future (clock set back) holds the day until 48 h past its own time', () => {
+    const noDay = { kind: 'daily-brief', status: 'SENT' };
+    const ahead = new Date(wallNow.getTime() + 72 * 3_600_000);
+    expect(resolveDayRecord([row('a', noDay, ahead)], day, wallNow)).toEqual({
+      kind: 'malformed',
+      problem: 'record a: day unreadable',
+    });
+    const later = new Date(ahead.getTime() + UNREADABLE_DAY_WINDOW_MS + 1);
+    expect(resolveDayRecord([row('a', noDay, ahead)], day, later)).toEqual({
+      kind: 'none',
+    });
+  });
+
   it.each(['2026-02-30', '2026-99-99'])(
     'a recent row dated %s (not a real day) holds the day, like an unreadable one; an old one does not',
     (impossible) => {

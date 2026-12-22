@@ -205,6 +205,11 @@ export type DayRecord =
  * - so do two rows for one day, which the lock should make impossible.
  * Ignored: rows of another real day, even if otherwise malformed, and ordinary messages (a
  * DAILY_DIGEST row without kind 'daily-brief' and without the record's fields).
+ *
+ * "Recent" has no lower bound on age: a row whose createdAt is in the future (the clock was set
+ * back after it was written) stays recent until the clock passes its createdAt plus
+ * UNREADABLE_DAY_WINDOW_MS, so a damaged one holds the brief for longer. That fails closed: a
+ * brief may be delayed or lost, never sent twice (follow-up F3, 24 Nov 2026).
  */
 export function resolveDayRecord(
   rows: StoredRow[],
