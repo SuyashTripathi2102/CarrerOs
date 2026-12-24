@@ -1,13 +1,23 @@
 import { Worker, Job } from 'bullmq';
 import { QueueNames } from '../queues/names';
-import { createRedisConnection } from '../queues/connection';
+import {
+  createCommandRedisConnection,
+  createRedisConnection,
+} from '../queues/connection';
 import { ApiClient } from '../api-client';
 import { AtsAdapter } from '../adapters/types';
 import { greenhouseAdapter } from '../adapters/greenhouse';
 import { leverAdapter } from '../adapters/lever';
 import { ashbyAdapter } from '../adapters/ashby';
 import { workableAdapter } from '../adapters/workable';
-import { smartrecruitersAdapter } from '../adapters/smartrecruiters';
+import {
+  setSrDetailCursorStore,
+  smartrecruitersAdapter,
+} from '../adapters/smartrecruiters';
+import {
+  CURSOR_COMMAND_TIMEOUT_MS,
+  redisCursorStore,
+} from '../adapters/sr-detail-cursor';
 import { recruiteeAdapter } from '../adapters/recruitee';
 import { breezyAdapter } from '../adapters/breezy';
 import { kekaAdapter } from '../adapters/keka';
@@ -152,12 +162,48 @@ export async function crawlCompany(
   console.log(
     `[crawl-company] ${companyName}: found=${result.found} new=${result.created} removed=${result.removed}`,
   );
+  // Only now, with the jobs accepted: an adapter's progress (a detail cursor) must never move
+  // for a crawl whose results were not saved. Its failure does not fail the crawl.
+  if (board.afterSync) {
+    try {
+      await board.afterSync();
+    } catch (err) {
+      console.warn(
+        `[crawl-company] ${companyName}: could not save the adapter's progress — ${crawlFailureReason(err)}`,
+      );
+    }
+  }
   return result;
+}
+
+/** The cursor's connection, open from worker start until closeCrawlCompanyCursor(). */
+let cursorConnection: { quit(): Promise<unknown>; disconnect(): void } | null =
+  null;
+
+/**
+ * Closes the SmartRecruiters cursor connection. The workers' shutdown calls it only after every
+ * worker has closed, which BullMQ does only once its in-flight jobs (each crawl, its sync and its
+ * afterSync) have finished, so nothing still needs it. Safe to call twice.
+ */
+export async function closeCrawlCompanyCursor(): Promise<void> {
+  const connection = cursorConnection;
+  cursorConnection = null;
+  if (!connection) return;
+  try {
+    await connection.quit();
+  } catch {
+    connection.disconnect();
+  }
 }
 
 export function startCrawlCompanyWorker(
   api: ApiClient,
 ): Worker<CrawlCompanyJobData> {
+  // SmartRecruiters' detail cursor lives in Redis, so it survives a worker restart. It has its own
+  // connection whose commands fail rather than wait (createCommandRedisConnection).
+  const redis = createCommandRedisConnection(CURSOR_COMMAND_TIMEOUT_MS);
+  cursorConnection = redis;
+  setSrDetailCursorStore(redisCursorStore(redis));
   const worker = new Worker<CrawlCompanyJobData>(
     QueueNames.CRAWL_COMPANY,
     (job: Job<CrawlCompanyJobData>) => crawlCompany(api, job.data),

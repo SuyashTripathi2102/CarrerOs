@@ -1,6 +1,12 @@
 import type { NormalizedJob } from '@careeros/shared';
 import { htmlToText } from './html';
 import {
+  HttpStatusError,
+  RATE_LIMIT_RETRIES,
+  retryAfterSeconds,
+  withRateLimitRetry,
+} from './http-retry';
+import {
   AtsAdapter,
   BoardFetch,
   capDescription,
@@ -56,38 +62,9 @@ const MAX_AGE_DAYS = 45;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-/** A non-2xx reply. The message is the same "POST <url> -> <status>" as before. */
-export class HttpStatusError extends Error {
-  constructor(
-    readonly status: number,
-    /** Seconds from a numeric Retry-After header, or null. */
-    readonly retryAfterSec: number | null,
-    message: string,
-  ) {
-    super(message);
-    this.name = 'HttpStatusError';
-  }
-}
-
-/**
- * A numeric Retry-After header in seconds, or null. A missing header is null, and
- * Number(null) is 0: read naively it would mean "retry now". An HTTP-date is not
- * parsed (null, so the default backoff applies).
- */
-export function retryAfterSeconds(header: string | null): number | null {
-  if (header == null || header.trim() === '') return null;
-  const n = Number(header);
-  return Number.isFinite(n) && n >= 0 ? n : null;
-}
-
-/** Retries of one request after HTTP 429, waiting Retry-After or 2 s, 4 s, 8 s. */
-export const RATE_LIMIT_RETRIES = 3;
-const RATE_LIMIT_BASE_MS = 2_000;
-/**
- * The longest Retry-After waited for. A longer one is not retried early (that would only earn
- * another 429): the request is given up, so the page is partial or the posting unchecked.
- */
-const RATE_LIMIT_MAX_WAIT_MS = 30_000;
+// The 429 retry lives in http-retry.ts (shared with SmartRecruiters since 2026-12-22); these
+// names are re-exported unchanged so every existing import from './workday' keeps working.
+export { HttpStatusError, RATE_LIMIT_RETRIES, retryAfterSeconds };
 
 /** The waits between retries. Tests replace `wait`, so no test sleeps. */
 export const workdayTiming = { wait: (ms: number) => sleep(ms) };
@@ -95,45 +72,17 @@ export const workdayTiming = { wait: (ms: number) => sleep(ms) };
 /**
  * Runs `post` (the probe, a list page or a posting detail), retrying only after HTTP 429
  * (Workday's rate limit), at most RATE_LIMIT_RETRIES times. Every other failure, a 429 after the
- * last retry, and a 429 whose Retry-After is over RATE_LIMIT_MAX_WAIT_MS are thrown as they
- * were, so the caller decides: the probe fails the attempt, a list page ends the walk partial,
- * a posting detail stays unchecked.
+ * last retry, and a 429 whose Retry-After is over the 30 s cap are thrown as they were, so the
+ * caller decides: the probe fails the attempt, a list page ends the walk partial, a posting
+ * detail stays unchecked. The logic is withRateLimitRetry's (http-retry.ts); the signature, the
+ * default wait and the "[workday]" log lines are as before.
  */
-export async function postWithRateLimitRetry<T>(
+export function postWithRateLimitRetry<T>(
   post: () => Promise<T>,
   label: string,
   wait: (ms: number) => Promise<void> = (ms) => workdayTiming.wait(ms),
 ): Promise<T> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return await post();
-    } catch (err) {
-      if (
-        !(err instanceof HttpStatusError) ||
-        err.status !== 429 ||
-        attempt >= RATE_LIMIT_RETRIES
-      ) {
-        throw err;
-      }
-      if (
-        err.retryAfterSec != null &&
-        err.retryAfterSec * 1000 > RATE_LIMIT_MAX_WAIT_MS
-      ) {
-        console.log(
-          `[workday] ${label}: rate-limited (429), Retry-After ${err.retryAfterSec} s is over the ${RATE_LIMIT_MAX_WAIT_MS / 1000} s cap: not retried early`,
-        );
-        throw err;
-      }
-      const ms =
-        err.retryAfterSec != null
-          ? err.retryAfterSec * 1000
-          : RATE_LIMIT_BASE_MS * 2 ** attempt;
-      console.log(
-        `[workday] ${label}: rate-limited (429), retry ${attempt + 1}/${RATE_LIMIT_RETRIES} in ${Math.round(ms / 1000)} s`,
-      );
-      await wait(ms);
-    }
-  }
+  return withRateLimitRetry(post, label, wait, '[workday]');
 }
 
 const INDIA_RE =

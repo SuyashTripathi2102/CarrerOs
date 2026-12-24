@@ -42,6 +42,14 @@ export const NormalizedJobSchema = z.object({
    * NOT_DEVELOPMENT, a confident claim about a posting nobody read.
    */
   descriptionSource: z.enum(['LIST', 'DETAIL', 'MISSING']).optional(),
+  /**
+   * True when this crawl did NOT read the posting's body (SmartRecruiters reads details through a
+   * rotating window; a detail request can fail). Ingest then keeps the stored description, its
+   * provenance and the stored link instead of overwriting them with nothing; a new posting is
+   * stored with an empty body and no provenance. Absent for every other adapter: unchanged.
+   * Not MISSING, which means the body was sought and is genuinely unavailable.
+   */
+  descriptionUnread: z.literal(true).optional(),
   raw: z.unknown().optional(), // original payload, stored for reprocessing
 });
 export type NormalizedJob = z.infer<typeof NormalizedJobSchema>;
