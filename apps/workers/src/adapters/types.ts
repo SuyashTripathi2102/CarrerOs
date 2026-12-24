@@ -13,6 +13,12 @@ export interface BoardFetch {
   complete: boolean;
   /** Why the walk stopped short. Present only when `complete` is false. */
   reason?: string;
+  /**
+   * OPTIONAL. Run by the crawl processor only after the API accepted these jobs, never after a
+   * failed sync: an adapter records progress here (SmartRecruiters' detail cursor), so progress
+   * is never saved for a crawl whose results were lost.
+   */
+  afterSync?: () => Promise<void>;
 }
 
 /** One adapter per ATS: fetch a company's board and normalize it. */
@@ -28,7 +34,7 @@ export interface AtsAdapter {
   fetchBoard?(identifier: string): Promise<BoardFetch>;
 }
 
-const USER_AGENT = 'CareerOS/0.1 (personal job-search agent)';
+export const USER_AGENT = 'CareerOS/0.1 (personal job-search agent)';
 
 export async function fetchJson<T>(url: string): Promise<T> {
   const res = await fetch(url, {

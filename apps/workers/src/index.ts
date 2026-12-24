@@ -2,7 +2,11 @@ import 'dotenv/config';
 import { installProcessGuard } from './process-guard';
 import { startQueueHealthCheck } from './queue-health.runner';
 import { ApiClient } from './api-client';
-import { startCrawlCompanyWorker } from './processors/crawl-company.processor';
+import {
+  closeCrawlCompanyCursor,
+  startCrawlCompanyWorker,
+} from './processors/crawl-company.processor';
+import { shutdownWorkers } from './shutdown';
 import {
   ensureBoardSchedules,
   startCrawlBoardWorker,
@@ -81,10 +85,9 @@ async function main() {
     `CareerOS workers started (${workers.length} processors listening).`,
   );
 
-  const shutdown = async () => {
-    await Promise.all(workers.map((w) => w.close()));
-    process.exit(0);
-  };
+  // Every worker first (each waits for its in-flight jobs), then the cursor connection; exits 0,
+  // or 1 at once if a worker fails to close (shutdownWorkers).
+  const shutdown = () => shutdownWorkers(workers, [closeCrawlCompanyCursor]);
   process.on('SIGTERM', () => void shutdown());
   process.on('SIGINT', () => void shutdown());
 }

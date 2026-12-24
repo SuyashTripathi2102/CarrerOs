@@ -679,9 +679,29 @@ export class IngestService implements OnModuleInit {
       });
     }
 
-    for (let i = 0; i < toUpsert.length; i += UPSERT_CHUNK) {
-      const chunk = toUpsert.slice(i, i + UPSERT_CHUNK);
+    // A posting whose body this crawl did NOT read (descriptionUnread: SmartRecruiters' rotating
+    // detail window, or a detail request that failed) is upserted in its own chunks, whose
+    // UPDATE leaves the stored description, its provenance and the stored link alone: the
+    // listing carries no body, and writing '' over a real one loses it (and re-embeds the job).
+    // A new such posting is inserted with an empty body and no provenance. Every other posting,
+    // from every other adapter, is upserted exactly as before.
+    const bodyAndLink = Prisma.sql`
+          description = EXCLUDED.description,
+          url = EXCLUDED.url,
+          -- COALESCE so a re-crawl by an adapter that does not report
+          -- provenance cannot erase provenance an earlier crawl established.
+          "descriptionSource" = COALESCE(EXCLUDED."descriptionSource", jobs."descriptionSource"),`;
+    const batches: { chunk: typeof toUpsert; keepBody: boolean }[] = [];
+    for (const keepBody of [false, true]) {
+      const group = toUpsert.filter(
+        (w) => (w.job.descriptionUnread === true) === keepBody,
+      );
+      for (let i = 0; i < group.length; i += UPSERT_CHUNK) {
+        batches.push({ chunk: group.slice(i, i + UPSERT_CHUNK), keepBody });
+      }
+    }
 
+    for (const { chunk, keepBody } of batches) {
       const ids = chunk.map(() => randomUUID());
       const chunkExternalIds = chunk.map((w) => w.job.externalId);
       const titles = chunk.map((w) => w.job.title);
@@ -761,8 +781,7 @@ export class IngestService implements OnModuleInit {
         )
         ON CONFLICT ("companyId", "externalId") DO UPDATE SET
           title = EXCLUDED.title,
-          description = EXCLUDED.description,
-          url = EXCLUDED.url,
+          ${keepBody ? Prisma.empty : bodyAndLink}
           location = EXCLUDED.location,
           country = EXCLUDED.country,
           "workMode" = EXCLUDED."workMode",
@@ -770,9 +789,6 @@ export class IngestService implements OnModuleInit {
           "salaryMax" = EXCLUDED."salaryMax",
           currency = EXCLUDED.currency,
           "postedAt" = EXCLUDED."postedAt",
-          -- COALESCE so a re-crawl by an adapter that does not report
-          -- provenance cannot erase provenance an earlier crawl established.
-          "descriptionSource" = COALESCE(EXCLUDED."descriptionSource", jobs."descriptionSource"),
           source = COALESCE(EXCLUDED.source, jobs.source),
           fingerprint = EXCLUDED.fingerprint,
           status = 'ACTIVE',

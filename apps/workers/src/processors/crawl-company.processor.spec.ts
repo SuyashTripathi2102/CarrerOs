@@ -1,4 +1,5 @@
 import type { NormalizedJob } from '@careeros/shared';
+import { srTiming } from '../adapters/smartrecruiters';
 import type { AtsAdapter } from '../adapters/types';
 import { crawlCompany } from './crawl-company.processor';
 
@@ -53,7 +54,10 @@ function srPosting(i: number) {
 const realFetch = global.fetch;
 let listingRequests: string[];
 
-/** The listing returns `count` postings and reports `totalFound`; details 404 (fast, and descriptions are not under test). */
+/**
+ * The listing serves `count` postings, 100 per page by `offset`, and reports `totalFound`; details
+ * 404 (fast, and descriptions are not under test).
+ */
 function mockSmartRecruiters(totalFound: number, count: number) {
   listingRequests = [];
   global.fetch = jest.fn((input: string | URL | Request) => {
@@ -65,8 +69,11 @@ function mockSmartRecruiters(totalFound: number, count: number) {
           : input.url;
     if (url.includes('/postings?')) {
       listingRequests.push(url);
-      const content = Array.from({ length: count }, (_, i) => srPosting(i));
-      const body = { offset: 0, limit: 100, totalFound, content };
+      const offset = Number(new URL(url).searchParams.get('offset') ?? 0);
+      const content = Array.from({ length: count }, (_, i) =>
+        srPosting(i),
+      ).slice(offset, offset + 100);
+      const body = { offset, limit: 100, totalFound, content };
       return Promise.resolve(
         new Response(JSON.stringify(body), { status: 200 }),
       );
@@ -87,26 +94,47 @@ const SR_JOB = {
 describe('crawlCompany: board completeness reaches the API', () => {
   let warn: jest.SpyInstance;
   let log: jest.SpyInstance;
+  const realWait = srTiming.wait;
   beforeEach(() => {
     warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
     log = jest.spyOn(console, 'log').mockImplementation(() => undefined);
+    srTiming.wait = () => Promise.resolve(); // no test sleeps
   });
   afterEach(() => {
     global.fetch = realFetch;
+    srTiming.wait = realWait;
     warn.mockRestore();
     log.mockRestore();
   });
 
-  it('a full first page of 100 when totalFound is 532: ingests the 100, marked INCOMPLETE, so nothing is retired', async () => {
+  // Until 2026-12-22 the adapter read one page and this test pinned that ("no extra paging
+  // traffic"). It now pages (S1): a board it can walk in full twice, agreeing, is complete; one
+  // whose pages run out before totalFound is still incomplete, so nothing is retired.
+  it('a board of 532 over six pages, both walks agreeing: ingests all 532, marked COMPLETE', async () => {
+    mockSmartRecruiters(532, 532);
+    const { api, calls } = fakeApi();
+    await crawlCompany(api, SR_JOB);
+    expect(calls).toEqual([
+      { source: 'smartrecruiters', jobs: 532, boardComplete: true },
+    ]);
+    expect(listingRequests).toHaveLength(12); // 6 pages, walked twice
+    expect(warn).not.toHaveBeenCalledWith(
+      expect.stringContaining('PARTIAL board'),
+    );
+  });
+
+  it('a full first page of 100 when totalFound is 532 but no more pages come: ingests the 100, marked INCOMPLETE, so nothing is retired', async () => {
     mockSmartRecruiters(532, 100);
     const { api, calls } = fakeApi();
     await crawlCompany(api, SR_JOB);
     expect(calls).toEqual([
       { source: 'smartrecruiters', jobs: 100, boardComplete: false },
     ]);
-    expect(listingRequests).toHaveLength(1); // no extra paging traffic
+    expect(listingRequests).toHaveLength(2);
     expect(warn).toHaveBeenCalledWith(
-      expect.stringContaining('PARTIAL board (listed 100 of totalFound 532'),
+      expect.stringContaining(
+        'PARTIAL board (an empty page at offset 100 before totalFound 532',
+      ),
     );
   });
 
